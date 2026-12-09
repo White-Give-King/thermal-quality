@@ -1,112 +1,32 @@
-"""Fixed-canvas valid thermal-panel cropping and preview utilities."""
+"""Automatic thermal-panel cropping and preview utilities."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, TypeAlias
+from collections.abc import Sequence
+from typing import TypeAlias
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
 ThermalBox: TypeAlias = tuple[int, int, int, int]
+ROI_ALGORITHM_VERSION = "automatic-border-scale-v1"
 
 
-def _thermal_settings(config: Mapping[str, Any]) -> Mapping[str, Any]:
-    settings = config.get("thermal_roi", config)
-    if not isinstance(settings, Mapping):
-        raise ValueError("thermal_roi configuration must be a mapping")
-    return settings
-
-
-def _positive_integer(settings: Mapping[str, Any], name: str) -> int:
-    value = settings.get(name)
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
-        raise ValueError(f"thermal_roi.{name} must be a positive integer")
-    return int(value)
-
-
-def _coordinate(settings: Mapping[str, Any], name: str) -> int:
-    value = settings.get(name)
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
-        raise ValueError(f"thermal_roi.{name} must be a non-negative integer")
-    return int(value)
-
-
-def validate_thermal_roi(
-    image_shape: Sequence[int], config: Mapping[str, Any]
-) -> ThermalBox:
-    """Validate the configured ROI and return the half-open XYWH crop.
-
-    ``mode: fixed`` uses explicit ``x``/``y``; ``mode: centered`` centers a
-    fixed-size crop in the image, which keeps the panel crop aligned for
-    mixed image sizes. Coordinates use the original image's top-left origin.
-    The returned box is ``(x, y, width, height)`` and denotes
-    ``[x, x+width) x [y, y+height)``.
-    """
-    if len(image_shape) not in (2, 3):
-        raise ValueError("image_shape must be (height, width) or (height, width, channels)")
-    height, width = int(image_shape[0]), int(image_shape[1])
-    if height <= 0 or width <= 0:
-        raise ValueError("image must have non-zero width and height")
-
-    image_settings = config.get("image", {})
-    if not isinstance(image_settings, Mapping):
-        raise ValueError("image configuration must be a mapping")
-    expected_width = image_settings.get("expected_width")
-    expected_height = image_settings.get("expected_height")
-    if expected_width is not None:
-        if isinstance(expected_width, bool) or not isinstance(expected_width, int) or expected_width <= 0:
-            raise ValueError("image.expected_width must be a positive integer")
-        if width != expected_width:
-            raise ValueError(
-                f"input width {width} does not match configured image.expected_width {expected_width}"
-            )
-    if expected_height is not None:
-        if isinstance(expected_height, bool) or not isinstance(expected_height, int) or expected_height <= 0:
-            raise ValueError("image.expected_height must be a positive integer")
-        if height != expected_height:
-            raise ValueError(
-                f"input height {height} does not match configured image.expected_height {expected_height}"
-            )
-
-    settings = _thermal_settings(config)
-    mode = settings.get("mode", "fixed")
-    if mode not in {"fixed", "centered"}:
-        raise ValueError(
-            f"unsupported thermal_roi.mode {mode!r}; supported modes are fixed and centered"
-        )
-    roi_width = _positive_integer(settings, "width")
-    roi_height = _positive_integer(settings, "height")
-    if mode == "fixed":
-        x = _coordinate(settings, "x")
-        y = _coordinate(settings, "y")
-    else:
-        if roi_width > width or roi_height > height:
-            raise ValueError(
-                f"centered thermal ROI {roi_width}x{roi_height} does not fit "
-                f"input dimensions {width}x{height}"
-            )
-        x = (width - roi_width) // 2
-        y = (height - roi_height) // 2
-    if x + roi_width > width or y + roi_height > height:
-        raise ValueError(
-            f"thermal ROI [{x}, {x + roi_width}) x [{y}, {y + roi_height}) "
-            f"exceeds input dimensions {width}x{height}"
-        )
-    return (x, y, roi_width, roi_height)
-
-
-def detect_black_border_roi(
-    image: NDArray[np.generic], *, black_threshold: int = 16
-) -> ThermalBox | None:
-    """Detect a panel-sized contiguous non-black region inside a dark frame."""
+def _validate_image(image: NDArray[np.generic]) -> None:
     if not isinstance(image, np.ndarray) or image.size == 0:
         raise ValueError("image is empty or is not a NumPy array")
     if image.ndim not in (2, 3) or (image.ndim == 3 and image.shape[2] not in (1, 3, 4)):
         raise ValueError("image must be gray, BGR, or BGRA")
     if not np.issubdtype(image.dtype, np.number) or not np.isfinite(image).all():
         raise ValueError("image must contain finite numeric pixels")
+
+
+def detect_thermal_roi(
+    image: NDArray[np.generic], *, black_threshold: int = 16
+) -> ThermalBox | None:
+    """Detect a thermal panel inside a dark frame or beside a vertical color scale."""
+    _validate_image(image)
     if (
         isinstance(black_threshold, bool)
         or not isinstance(black_threshold, (int, np.integer))
@@ -133,23 +53,94 @@ def detect_black_border_roi(
         or component_area < image_width * image_height * 0.1
     ):
         return None
-    if x == 0 and y == 0 and roi_width == image_width and roi_height == image_height:
+    if x != 0 or y != 0 or roi_width != image_width or roi_height != image_height:
+        return (x, y, roi_width, roi_height)
+
+    if image.ndim == 3 and image.shape[2] >= 3:
+        luminance = (
+            image[:, :, 0].astype(np.float64) * 0.114
+            + image[:, :, 1].astype(np.float64) * 0.587
+            + image[:, :, 2].astype(np.float64) * 0.299
+        )
+    else:
+        luminance = intensity
+    minimum = float(np.min(luminance))
+    maximum = float(np.max(luminance))
+    if maximum <= minimum:
         return None
-    return (x, y, roi_width, roi_height)
+    normalized = np.round(
+        (luminance - minimum) * (255.0 / (maximum - minimum))
+    ).astype(np.uint8)
+    _, bright = cv2.threshold(
+        normalized, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+    kernel = np.ones(
+        (
+            max(3, int(np.ceil(image_height / 60))),
+            max(3, int(np.ceil(image_width / 150))),
+        ),
+        dtype=np.uint8,
+    )
+    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, kernel)
+    _, _, bright_stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
+    if len(bright_stats) <= 1:
+        return None
+
+    minimum_panel_width = max(2, int(np.ceil(image_width * 0.5)))
+    minimum_panel_height = max(2, int(np.ceil(image_height * 0.4)))
+    minimum_panel_area = image_width * image_height * 0.15
+    panel_candidates = [
+        tuple(int(value) for value in stat)
+        for stat in bright_stats[1:]
+        if stat[cv2.CC_STAT_WIDTH] >= minimum_panel_width
+        and stat[cv2.CC_STAT_HEIGHT] >= minimum_panel_height
+        and stat[cv2.CC_STAT_AREA] >= minimum_panel_area
+    ]
+    if not panel_candidates:
+        return None
+    panel = max(panel_candidates, key=lambda stat: stat[4])
+    panel_x, _, panel_width, _, _ = panel
+    panel_right = panel_x + panel_width
+
+    minimum_scale_height = max(2, int(np.ceil(image_height * 0.25)))
+    maximum_scale_width = max(2, int(np.ceil(image_width * 0.12)))
+    scale_candidates = [
+        tuple(int(value) for value in stat)
+        for stat in bright_stats[1:]
+        if stat[cv2.CC_STAT_WIDTH] <= maximum_scale_width
+        and stat[cv2.CC_STAT_HEIGHT] >= minimum_scale_height
+        and (
+            stat[cv2.CC_STAT_LEFT] >= int(image_width * 0.7)
+            or stat[cv2.CC_STAT_LEFT] + stat[cv2.CC_STAT_WIDTH]
+            <= int(image_width * 0.3)
+        )
+    ]
+
+    for scale_x, _, scale_width, _, _ in sorted(
+        scale_candidates, key=lambda stat: stat[0]
+    ):
+        if scale_x >= int(image_width * 0.7) and panel_right <= scale_x:
+            panel_edge = (panel_right + scale_x) // 2
+            if panel_edge >= minimum_panel_width:
+                return (0, 0, panel_edge, image_height)
+        scale_right = scale_x + scale_width
+        if scale_right <= int(image_width * 0.3) and panel_x >= scale_right:
+            panel_edge = (scale_right + panel_x) // 2
+            if image_width - panel_edge >= minimum_panel_width:
+                return (panel_edge, 0, image_width - panel_edge, image_height)
+    return None
 
 
 def extract_thermal_roi(
-    image: NDArray[np.generic], config: Mapping[str, Any]
+    image: NDArray[np.generic],
 ) -> tuple[NDArray[np.generic], ThermalBox]:
-    """Return a source-preserving thermal-panel crop and original-image XYWH box."""
-    if not isinstance(image, np.ndarray) or image.size == 0:
-        raise ValueError("image is empty or is not a NumPy array")
-    if image.ndim not in (2, 3) or (image.ndim == 3 and image.shape[2] not in (1, 3, 4)):
-        raise ValueError("image must be gray, BGR, or BGRA")
-    if not np.issubdtype(image.dtype, np.number) or not np.isfinite(image).all():
-        raise ValueError("image must contain finite numeric pixels")
-    x, y, width, height = validate_thermal_roi(image.shape, config)
-    return image[y : y + height, x : x + width].copy(), (x, y, width, height)
+    """Automatically crop a detected panel, using the full image as final fallback."""
+    _validate_image(image)
+    roi = detect_thermal_roi(image)
+    if roi is None:
+        roi = (0, 0, int(image.shape[1]), int(image.shape[0]))
+    x, y, width, height = roi
+    return image[y : y + height, x : x + width].copy(), roi
 
 
 def draw_thermal_roi(

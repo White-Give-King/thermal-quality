@@ -25,7 +25,7 @@ from annotation_storage import (
 )
 from decision import LABELS
 from image_io import IMAGE_SUFFIXES, ImageData, decode_image_bytes
-from thermal_roi import extract_thermal_roi
+from thermal_roi import ROI_ALGORITHM_VERSION, extract_thermal_roi
 
 MANIFEST_FILENAME = "manifest.json"
 
@@ -313,10 +313,7 @@ class DatasetVersionStore:
             else []
         )
         prepared: list[tuple[Path, str, str, str, str, np.ndarray]] = []
-        roi_settings = config.get("thermal_roi", {})
-        roi_token = hashlib.sha256(
-            json.dumps(roi_settings, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        ).hexdigest()[:12]
+        roi_token = hashlib.sha256(ROI_ALGORITHM_VERSION.encode("utf-8")).hexdigest()[:12]
 
         for label, files in files_by_label.items():
             if label not in LABELS:
@@ -342,7 +339,7 @@ class DatasetVersionStore:
                     max_dimension=int(config.get("image", {}).get("max_dimension", 12000)),
                     float_range=config.get("image", {}).get("float_range"),
                 )
-                panel, _ = extract_thermal_roi(image_data.image, config)
+                panel, _ = extract_thermal_roi(image_data.image)
                 source_name = f"{digest}{path.suffix.lower()}"
                 image_name = f"{digest}_{roi_token}.png"
                 prepared.append((path, label, digest, source_name, image_name, panel))

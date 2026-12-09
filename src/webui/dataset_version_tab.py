@@ -61,7 +61,7 @@ def build_dataset_version_tab(
     tab: gr.Tab | None = None,
 ) -> None:
     gr.Markdown(
-        "`data/` 初始化为 v1。导入图片创建并训练新版本；回档切换生效版本，删除版本会移除对应快照和训练产物，共享图片保留。",
+        "`data/` 初始化为 v1。导入图片创建并训练新版本；选择版本即可切换生效版本，删除版本会移除对应快照和训练产物，共享图片保留。",
         elem_classes=["tab-hint"],
     )
     with gr.Row():
@@ -72,23 +72,16 @@ def build_dataset_version_tab(
             interactive=True,
             scale=1,
         )
-        with gr.Column(scale=1, min_width=260):
+        with gr.Column(scale=0, min_width=120):
             with gr.Row():
                 refresh_button = gr.Button(
-                    "刷新",
+                    "刷新列表",
                     variant="secondary",
                     size="md",
                     scale=1,
                     min_width=115,
                 )
             with gr.Row():
-                rollback_button = gr.Button(
-                    "回档到所选版本",
-                    elem_classes=["version-rollback-button"],
-                    size="md",
-                    scale=1,
-                    min_width=115,
-                )
                 delete_button = gr.Button(
                     "无法删除",
                     variant="stop",
@@ -170,18 +163,22 @@ def build_dataset_version_tab(
             _delete_button_update(status),
         )
 
-    def rollback(root: str, version: int | float | None) -> tuple[Any, str, Any]:
+    def activate_selected_version(
+        root: str,
+        version: int | float | None,
+    ) -> tuple[Any, str, Any, str]:
         if version is None or isinstance(version, bool) or int(version) != version:
-            raise gr.Error("请选择要回档的数据集版本。")
+            raise gr.Error("请选择数据集版本。")
         try:
             status = service.activate_dataset_version(root, int(version))
         except (OSError, ValueError, RuntimeError) as exc:
-            raise gr.Error(f"回档失败：{exc}") from exc
+            raise gr.Error(f"切换数据集版本失败：{exc}") from exc
         choices, message = _version_display(status)
         return (
             gr.Dropdown(choices=choices, value=status["active_version"]),
-            f"已回档。{message}",
+            f"已切换版本。{message}",
             _delete_button_update(status),
+            show_training(root, int(version)),
         )
 
     def delete_version(
@@ -264,10 +261,10 @@ def build_dataset_version_tab(
             delete_button,
         ],
     )
-    rollback_button.click(
-        rollback,
+    version_select.input(
+        activate_selected_version,
         inputs=[data_root.root, version_select],
-        outputs=[version_select, version_status, delete_button],
+        outputs=[version_select, version_status, delete_button, training_detail],
         api_name=False,
     )
     delete_button.click(
@@ -285,10 +282,6 @@ def build_dataset_version_tab(
             "共享图片不会删除。此操作不可撤销。`); "
             "return [root, version, confirmed]; }"
         ),
-    )
-    version_select.change(
-        show_training, inputs=[data_root.root, version_select], outputs=training_detail,
-        api_name=False,
     )
     refresh_button.click(
         show_training, inputs=[data_root.root, version_select], outputs=training_detail,

@@ -1,4 +1,4 @@
-"""「图片标注」标签页：缩略图导航、快捷标注与热区调整。"""
+"""「图片标注」标签页：缩略图导航与快捷标注。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import gradio as gr
 from webui.data_root import DataRootPanel
 from webui_service import WebUIService
 
-_no_session_annotation = ([], "点击“载入 data 图片”开始标注。", 1, 0, 0, 1, 1, [])
+_no_session_annotation = ([], "点击“载入 data 图片”开始标注。", 1, [])
 
 
 def _selected_gallery_index(
@@ -26,32 +26,6 @@ def _selected_gallery_index(
     return indices[position]
 
 
-def _bounded_roi(
-    x: float,
-    y: float,
-    width: float,
-    height: float,
-    image_width: int,
-    image_height: int,
-) -> tuple[int, int, int, int]:
-    roi_width = max(1, min(int(width), image_width))
-    roi_height = max(1, min(int(height), image_height))
-    roi_x = max(0, min(int(x), image_width - roi_width))
-    roi_y = max(0, min(int(y), image_height - roi_height))
-    return roi_x, roi_y, roi_width, roi_height
-
-
-def _roi_input_updates(
-    x: int, y: int, width: int, height: int
-) -> tuple[dict[str, Any], ...]:
-    return (
-        gr.update(value=x),
-        gr.update(value=y),
-        gr.update(value=width),
-        gr.update(value=height),
-    )
-
-
 def _annotation_outputs(
     service: WebUIService, session_id: str, *, original: bool = False
 ) -> tuple[Any, ...]:
@@ -61,15 +35,8 @@ def _annotation_outputs(
     preview_warning = (
         f' | 无法预览：{", ".join(preview_errors)}' if preview_errors else ""
     )
-    roi = result["roi"]
     gallery_indices = result["gallery_indices"]
     label_message = " | 已标注" if result["label"] else ""
-    roi_inputs = _roi_input_updates(
-        roi["x"],
-        roi["y"],
-        roi["width"],
-        roi["height"],
-    )
     return (
         gr.update(
             value=result["gallery"],
@@ -87,7 +54,6 @@ def _annotation_outputs(
             f'{preview_warning}'
         ),
         result["index"] + 1,
-        *roi_inputs,
         gallery_indices,
     )
 
@@ -100,8 +66,7 @@ def build_annotation_tab(
         "点击下方缩略图可放大预览，"
         "点击「清晰 / 临界 / 模糊」保存标注并切换到下一张，"
         "也可按 ← 清晰、↑ 临界、→ 模糊快速标注；"
-        "每张图片独立识别黑边，未识别时使用居中热区；"
-        "每图裁剪参数保存在 `data/annotations.sqlite3`，"
+        "每张图片由程序自动识别黑边或温度色标；未识别时保留整图，"
         "标签与热区裁剪图写入 `data/images/`。",
         elem_classes=["tab-hint"],
     )
@@ -193,36 +158,10 @@ def build_annotation_tab(
             min_width=170,
             elem_classes=["plain-checkbox"],
         )
-    with gr.Accordion("调整热区裁剪坐标", open=False):
-        with gr.Row():
-            roi_x = gr.Number(label="x", value=0, precision=0)
-            roi_y = gr.Number(label="y", value=0, precision=0)
-            roi_width = gr.Number(label="width", value=1, precision=0)
-            roi_height = gr.Number(label="height", value=1, precision=0)
-        with gr.Row(equal_height=True):
-            apply_roi = gr.Button(
-                "应用坐标预览",
-                scale=0,
-                min_width=150,
-                interactive=False,
-            )
-            save_roi = gr.Button(
-                "保存当前图片裁剪并更新标注",
-                variant="primary",
-                scale=0,
-                min_width=220,
-                interactive=False,
-            )
-            roi_message = gr.Markdown(elem_classes=["status-text"])
-
     annotation_view_outputs = [
         annotation_gallery,
         annotation_counter,
         annotation_index,
-        roi_x,
-        roi_y,
-        roi_width,
-        roi_height,
         gallery_indices_state,
     ]
 
@@ -233,8 +172,6 @@ def build_annotation_tab(
         quick_sharp,
         quick_borderline,
         quick_defocused,
-        apply_roi,
-        save_roi,
     ]
 
     def _annotation_buttons_update(enabled: bool) -> tuple[Any, ...]:
@@ -247,7 +184,7 @@ def build_annotation_tab(
                 result["session_id"],
                 (
                     f'已载入 {result["total"]} 张图片（按需读取），输出目录：{result["output_dir"]}'
-                    f'；标注与裁剪数据库：{result["roi_database_path"]}'
+                    f'；标注数据库：{result["roi_database_path"]}'
                 ),
                 *_annotation_outputs(service, result["session_id"], original=original),
                 *_annotation_buttons_update(True),
@@ -281,7 +218,7 @@ def build_annotation_tab(
             service.navigate(session_id, int(index) - 1)
             return _annotation_outputs(service, session_id, original=original)
         except (OSError, ValueError, RuntimeError) as exc:
-            return ([], f"跳转失败：{exc}", index, 0, 0, 1, 1, [])
+            return ([], f"跳转失败：{exc}", index, [])
 
     previous_button.click(
         lambda session, index, original: navigate_annotation(
@@ -318,7 +255,7 @@ def build_annotation_tab(
                 outputs[1] = f"没有可领取的未标注图片。{outputs[1]}"
             return tuple(outputs)
         except (OSError, ValueError, RuntimeError) as exc:
-            return ([], f"切换未标注图片失败：{exc}", 1, 0, 0, 1, 1, [])
+            return ([], f"切换未标注图片失败：{exc}", 1, [])
 
     next_unlabeled_button.click(
         next_unlabeled_annotation,
@@ -393,77 +330,5 @@ def build_annotation_tab(
         ),
         inputs=[annotation_session, original_view],
         outputs=annotation_view_outputs,
-        api_name=False,
-    )
-
-    def update_roi(
-        session_id: str,
-        x: float,
-        y: float,
-        width: float,
-        height: float,
-        save: bool,
-        original: bool,
-    ) -> tuple[Any, ...]:
-        if not session_id:
-            raise gr.Error("请先载入 data 图片。")
-        result = service.update_roi(
-            session_id,
-            int(x),
-            int(y),
-            int(width),
-            int(height),
-            save=save,
-        )
-        message = (
-            f'当前图片的热区参数已保存；更新了 {result["updated_labels"]} 个已标注样本。'
-            if save
-            else "当前图片的热区预览已应用，尚未保存参数。"
-        )
-        return (
-            *_annotation_outputs(service, session_id, original=original),
-            message,
-        )
-
-    def constrain_roi_inputs(
-        session_id: str, x: float, y: float, width: float, height: float
-    ) -> tuple[Any, ...]:
-        if not session_id:
-            return tuple(gr.update() for _ in range(4))
-        image_width, image_height = service.annotation_image_size(session_id)
-        bounded_roi = _bounded_roi(
-            x, y, width, height, image_width, image_height
-        )
-        return _roi_input_updates(*bounded_roi)
-
-    roi_inputs = [
-        annotation_session,
-        roi_x,
-        roi_y,
-        roi_width,
-        roi_height,
-        original_view,
-    ]
-    for roi_input in (roi_x, roi_y, roi_width, roi_height):
-        roi_input.change(
-            constrain_roi_inputs,
-            inputs=roi_inputs[:5],
-            outputs=[roi_x, roi_y, roi_width, roi_height],
-            api_name=False,
-        )
-    apply_roi.click(
-        lambda session, x, y, width, height, original: update_roi(
-            session, x, y, width, height, False, original
-        ),
-        inputs=roi_inputs,
-        outputs=[*annotation_view_outputs, roi_message],
-        api_name=False,
-    )
-    save_roi.click(
-        lambda session, x, y, width, height, original: update_roi(
-            session, x, y, width, height, True, original
-        ),
-        inputs=roi_inputs,
-        outputs=[*annotation_view_outputs, roi_message],
         api_name=False,
     )

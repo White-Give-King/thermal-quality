@@ -1,13 +1,6 @@
 image:
   max_dimension: 12000
   float_range: null
-thermal_roi:
-  # The thermal panel is centered in the frame regardless of canvas size,
-  # so the panel crop is centered with a fixed size. For A7 1993x1080 this
-  # equals the previous fixed ROI (x=592, y=0, width=809, height=1080).
-  mode: centered
-  width: 809
-  height: 1080
 classifier:
   weights: null
   input_size: 224

@@ -11,14 +11,9 @@ import cv2
 import numpy as np
 import pytest
 import torch
-import yaml
 
 import webui_service
-from annotation_storage import (
-    load_image_annotations,
-    load_image_rois,
-    save_roi_coordinates,
-)
+from annotation_storage import load_image_annotations
 from classifier import load_classifier
 from webui_service import (
     TrainingJobs,
@@ -345,15 +340,6 @@ def test_prediction_file_returns_real_model_result_and_previews(monkeypatch, tmp
     )
     config = tmp_path / "config.yaml"
     config.write_text(
-        "image:\n"
-        "  expected_width: 64\n"
-        "  expected_height: 64\n"
-        "thermal_roi:\n"
-        "  mode: fixed\n"
-        "  x: 8\n"
-        "  y: 4\n"
-        "  width: 48\n"
-        "  height: 56\n"
         "classifier:\n"
         "  confidence_threshold: 0.6\n",
         encoding="utf-8",
@@ -412,18 +398,9 @@ def test_prediction_file_returns_real_model_result_and_previews(monkeypatch, tmp
     assert len(loads) == 2
 
 
-def test_web_annotation_workspace_navigate_label_and_roi_persistence(monkeypatch, tmp_path) -> None:
+def test_web_annotation_workspace_navigate_and_label(monkeypatch, tmp_path) -> None:
     config = tmp_path / "default.yaml"
     config.write_text(
-        "image:\n"
-        "  expected_width: 64\n"
-        "  expected_height: 64\n"
-        "thermal_roi:\n"
-        "  mode: fixed\n"
-        "  x: 2 # keep this comment\n"
-        "  y: 3\n"
-        "  width: 48\n"
-        "  height: 56\n"
         "classifier:\n"
         "  input_size: 64\n",
         encoding="utf-8",
@@ -470,11 +447,6 @@ def test_web_annotation_workspace_navigate_label_and_roi_persistence(monkeypatch
     assert len(current["gallery"]) == 2
     assert len(current["gallery_indices"]) == 2
     assert current["preview_errors"] == []
-    with pytest.raises(ValueError, match="exceeds input dimensions"):
-        service.update_roi(
-            session_id, x=17, y=4, width=48, height=56, save=False
-        )
-
     saved = service.save_label(session_id, label="sharp", advance=True)
     assert saved["index"] == 1
     assert saved["label"] is None
@@ -484,8 +456,7 @@ def test_web_annotation_workspace_navigate_label_and_roi_persistence(monkeypatch
     assert len(annotations) == 1
     assert annotations[0]["label"] == "sharp"
     saved_crop = output / annotations[0]["image_path"]
-    assert cv2.imread(str(saved_crop)).shape[:2] == (56, 48)
-    assert load_image_rois(roi_database)["frame-1.png"] == (8, 4, 48, 56)
+    assert cv2.imread(str(saved_crop)).shape[:2] == (64, 64)
     assert annotations[0]["source_path"] == str((input_dir / "frame-1.png").resolve())
 
     repeated = service.start_annotation(str(workspace_root), "ThermalA")
@@ -498,31 +469,8 @@ def test_web_annotation_workspace_navigate_label_and_roi_persistence(monkeypatch
     assert updated["skipped"] is True
     assert load_image_annotations(roi_database)[0]["label"] == "sharp"
 
-    applied = service.update_roi(
-        repeated["session_id"], x=10, y=5, width=40, height=50, save=False
-    )
-    assert applied["roi"] == {"x": 10, "y": 5, "width": 40, "height": 50}
-    assert load_image_rois(roi_database)["frame-1.png"] == (8, 4, 48, 56)
-    persisted = service.update_roi(
-        repeated["session_id"], x=10, y=5, width=40, height=50, save=True
-    )
-    assert persisted["updated_labels"] == 1
-    assert cv2.imread(str(saved_crop)).shape[:2] == (50, 40)
     independently_detected = service.navigate(repeated["session_id"], 1)
-    assert independently_detected["roi"] == {
-        "x": 8,
-        "y": 4,
-        "width": 48,
-        "height": 56,
-    }
-    saved_second_roi = service.update_roi(
-        repeated["session_id"], x=12, y=6, width=30, height=40, save=True
-    )
-    assert saved_second_roi["updated_labels"] == 0
-    assert load_image_rois(roi_database) == {
-        "frame-1.png": (10, 5, 40, 50),
-        "frame-2.png": (12, 6, 30, 40),
-    }
+    assert independently_detected["roi"] == {"x": 0, "y": 0, "width": 64, "height": 64}
     assert {
         row["source_path"]: row["label"]
         for row in load_image_annotations(roi_database)
@@ -535,23 +483,11 @@ def test_web_annotation_workspace_navigate_label_and_roi_persistence(monkeypatch
     restarted_first = service.render_annotation(
         service.get_annotation_session(restarted["session_id"]), original=False
     )
-    assert restarted_first["roi"] == {"x": 12, "y": 6, "width": 30, "height": 40}
+    assert restarted_first["roi"] == {"x": 0, "y": 0, "width": 64, "height": 64}
     restarted_second = service.navigate(restarted["session_id"], 1)
-    assert restarted_second["roi"] == {
-        "x": 12,
-        "y": 6,
-        "width": 30,
-        "height": 40,
-    }
+    assert restarted_second["roi"] == {"x": 0, "y": 0, "width": 64, "height": 64}
     restarted_first = service.navigate(restarted["session_id"], 0)
-    assert restarted_first["roi"] == {
-        "x": 10,
-        "y": 5,
-        "width": 40,
-        "height": 50,
-    }
-    config_text = config.read_text(encoding="utf-8")
-    assert "x: 2 # keep this comment" in config_text
+    assert restarted_first["roi"] == {"x": 0, "y": 0, "width": 64, "height": 64}
 
 
 def test_annotation_queue_assigns_distinct_images_across_web_sessions(
@@ -560,7 +496,6 @@ def test_annotation_queue_assigns_distinct_images_across_web_sessions(
     config = tmp_path / "default.yaml"
     config.write_text(
         "image:\n  max_dimension: 12000\n"
-        "thermal_roi:\n  mode: fixed\n  x: 0\n  y: 0\n  width: 32\n  height: 32\n"
         "classifier:\n  input_size: 32\n",
         encoding="utf-8",
     )
@@ -604,13 +539,12 @@ def test_annotation_queue_assigns_distinct_images_across_web_sessions(
     }
 
 
-def test_annotation_detects_each_frame_and_uses_config_fallback_when_missing(
+def test_annotation_detects_each_frame_and_uses_full_image_fallback(
     monkeypatch, tmp_path
 ) -> None:
     config = tmp_path / "default.yaml"
     config.write_text(
-        "image:\n  max_dimension: 12000\n"
-        "thermal_roi:\n  mode: fixed\n  x: 8\n  y: 4\n  width: 48\n  height: 56\n",
+        "image:\n  max_dimension: 12000\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
@@ -635,21 +569,18 @@ def test_annotation_detects_each_frame_and_uses_config_fallback_when_missing(
     session = service.get_annotation_session(created["session_id"])
     first = service.render_annotation(session, original=False)
     assert first["roi"] == {"x": 8, "y": 6, "width": 48, "height": 51}
-    assert service.annotation_image_size(created["session_id"]) == (64, 64)
-
     second = service.navigate(created["session_id"], 1)
-    assert second["roi"] == {"x": 8, "y": 4, "width": 48, "height": 56}
+    assert second["roi"] == {"x": 0, "y": 0, "width": 64, "height": 64}
     third = service.navigate(created["session_id"], 2)
     assert third["roi"] == {"x": 2, "y": 3, "width": 60, "height": 58}
 
 
-def test_annotation_uses_config_fallback_for_each_image_orientation(
+def test_annotation_uses_full_image_fallback_for_each_image_orientation(
     monkeypatch, tmp_path
 ) -> None:
     config = tmp_path / "default.yaml"
     config.write_text(
-        "image:\n  max_dimension: 12000\n"
-        "thermal_roi:\n  mode: fixed\n  x: 8\n  y: 4\n  width: 40\n  height: 56\n",
+        "image:\n  max_dimension: 12000\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
@@ -673,23 +604,7 @@ def test_annotation_uses_config_fallback_for_each_image_orientation(
     assert first["roi"] == {"x": 10, "y": 8, "width": 44, "height": 64}
 
     second = service.navigate(created["session_id"], 1)
-    assert second["roi"] == {"x": 20, "y": 4, "width": 40, "height": 56}
-
-
-def test_save_roi_coordinates_switches_centered_config_to_fixed(tmp_path) -> None:
-    config = tmp_path / "default.yaml"
-    config.write_text(
-        "image:\n  max_dimension: 12000\n"
-        "thermal_roi:\n  mode: centered\n  width: 64\n  height: 64\n"
-        "classifier:\n  input_size: 64\n",
-        encoding="utf-8",
-    )
-
-    save_roi_coordinates(config, (10, 5, 40, 50))
-
-    roi = yaml.safe_load(config.read_text(encoding="utf-8"))["thermal_roi"]
-    assert roi["mode"] == "fixed"
-    assert (roi["x"], roi["y"], roi["width"], roi["height"]) == (10, 5, 40, 50)
+    assert second["roi"] == {"x": 0, "y": 0, "width": 80, "height": 64}
 
 
 def test_web_annotation_session_creation_does_not_decode_entire_workspace(
@@ -697,8 +612,7 @@ def test_web_annotation_session_creation_does_not_decode_entire_workspace(
 ) -> None:
     config = tmp_path / "default.yaml"
     config.write_text(
-        "image:\n  max_dimension: 12000\n"
-        "thermal_roi:\n  mode: fixed\n  x: 0\n  y: 0\n  width: 64\n  height: 64\n",
+        "image:\n  max_dimension: 12000\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
@@ -721,15 +635,7 @@ def test_web_annotation_session_creation_does_not_decode_entire_workspace(
 def test_web_annotation_rejects_invalid_label_and_image_index(monkeypatch, tmp_path) -> None:
     config = tmp_path / "default.yaml"
     config.write_text(
-        "image:\n"
-        "  expected_width: 64\n"
-        "  expected_height: 64\n"
-        "thermal_roi:\n"
-        "  mode: fixed\n"
-        "  x: 0\n"
-        "  y: 0\n"
-        "  width: 64\n"
-        "  height: 64\n",
+        "image:\n  max_dimension: 12000\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
@@ -754,12 +660,7 @@ def test_web_annotation_rejects_invalid_label_and_image_index(monkeypatch, tmp_p
 def test_web_annotation_supports_grouped_workspace(monkeypatch, tmp_path) -> None:
     config = tmp_path / "default.yaml"
     config.write_text(
-        "image:\n"
-        "  expected_width: 64\n"
-        "  expected_height: 64\n"
-        "thermal_roi:\n"
-        "  mode: fixed\n"
-        "  x: 0\n  y: 0\n  width: 64\n  height: 64\n",
+        "image:\n  max_dimension: 12000\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))

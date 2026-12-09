@@ -26,10 +26,7 @@ from annotation_storage import (
     LABELS,
     ROI_DATABASE_FILENAME,
     load_image_annotations,
-    load_image_rois,
-    save_image_roi,
     save_panel_label,
-    write_png,
 )
 from classifier import (
     ARCHITECTURES,
@@ -46,7 +43,6 @@ from image_io import (
 from inference import INFERENCE_BATCH_SIZE, InferenceEngine, load_config
 from thermal_roi import (
     ThermalBox,
-    detect_black_border_roi,
     draw_thermal_roi,
     extract_thermal_roi,
 )
@@ -748,11 +744,6 @@ class WebUIService:
                 return index
         return None
 
-    def annotation_image_size(self, session_id: str) -> tuple[int, int]:
-        session = self.get_annotation_session(session_id)
-        height, width = self._image_at(session, session["index"]).shape[:2]
-        return width, height
-
     def annotation_status(self, session_id: str) -> dict[str, Any]:
         session = self.get_annotation_session(session_id)
         index = session["index"]
@@ -795,54 +786,15 @@ class WebUIService:
             session["full_image"] = (index, image)
         return image
 
-    def _image_path_key(self, session: dict[str, Any], index: int) -> str:
-        return session["paths"][index].relative_to(session["image_dir"]).as_posix().casefold()
-
     def _roi_for_image(
         self, session: dict[str, Any], index: int
     ) -> ThermalBox:
         image_rois: dict[int, ThermalBox] = session["image_rois"]
         roi = image_rois.get(index)
-        if roi is not None:
-            image = self._image_at(session, index)
-            height, width = image.shape[:2]
-            roi_width = min(roi[2], width)
-            roi_height = min(roi[3], height)
-            fitted_roi = (
-                min(roi[0], width - roi_width),
-                min(roi[1], height - roi_height),
-                roi_width,
-                roi_height,
-            )
-            image_rois[index] = fitted_roi
-            return fitted_roi
-        image = self._image_at(session, index)
-        detected_roi = detect_black_border_roi(image)
-        if detected_roi is not None:
-            roi = detected_roi
-        else:
-            config = dict(session["config"])
-            settings = dict(config["thermal_roi"])
-            settings["mode"] = "centered"
-            config["thermal_roi"] = settings
-            _, roi = extract_thermal_roi(image, config)
-        image_rois[index] = roi
+        if roi is None:
+            _, roi = extract_thermal_roi(self._image_at(session, index))
+            image_rois[index] = roi
         return roi
-
-    def _image_config(
-        self, session: dict[str, Any], index: int
-    ) -> dict[str, Any]:
-        x, y, width, height = self._roi_for_image(session, index)
-        config = dict(session["config"])
-        config["thermal_roi"] = {
-            **session["config"]["thermal_roi"],
-            "x": x,
-            "y": y,
-            "width": width,
-            "height": height,
-            "mode": "fixed",
-        }
-        return config
 
     def _panel_at(
         self, session: dict[str, Any], index: int
@@ -851,17 +803,11 @@ class WebUIService:
         cached = session["panels"].get(index)
         if cached is not None:
             return cached
-        panel, box = extract_thermal_roi(
-            self._image_at(session, index), self._image_config(session, index)
-        )
+        panel, box = extract_thermal_roi(self._image_at(session, index))
         session["panels"][index] = (panel, box)
         while len(session["panels"]) > PANEL_CACHE_SIZE:
             session["panels"].pop(next(iter(session["panels"])))
         return panel, box
-
-    def _clear_image_cache(self, session: dict[str, Any]) -> None:
-        session["panels"].clear()
-        session["full_image"] = None
 
     def render_annotation(self, session: dict[str, Any], *, original: bool) -> dict[str, Any]:
         current = session["index"]
@@ -1013,13 +959,7 @@ class WebUIService:
                 for row in load_image_annotations(baseline_database)
                 if row["source_path"]
             }
-        stored_rois = load_image_rois(roi_database_path)
         resolved_image_dir = image_dir.resolve()
-        stored_rois_by_index: dict[int, ThermalBox] = {}
-        for index, path in enumerate(source_paths):
-            key = path.relative_to(resolved_image_dir).as_posix().casefold()
-            if key in stored_rois:
-                stored_rois_by_index[index] = stored_rois[key]
         session_id = uuid.uuid4().hex
         labels: dict[str, str] = {}
         session = {
@@ -1035,7 +975,7 @@ class WebUIService:
             "labels": labels,
             "baseline_labels": baseline_labels,
             "claimed_index": None,
-            "image_rois": stored_rois_by_index,
+            "image_rois": {},
             "panels": {},
             "full_image": None,
         }
@@ -1132,12 +1072,6 @@ class WebUIService:
                 ):
                         raise ValueError("该图片已标注或已分配给其他网页")
                 panel, _ = self._panel_at(session, index)
-                roi = self._roi_for_image(session, index)
-                save_image_roi(
-                    session["roi_database_path"],
-                    self._image_path_key(session, index),
-                    roi,
-                )
                 saved = save_panel_label(
                     session["output_dir"],
                     session["roi_database_path"],
@@ -1160,88 +1094,6 @@ class WebUIService:
             "skipped": skipped,
             **self.render_annotation(session, original=False),
         }
-
-    def _recrop_batch(
-        self,
-        session: dict[str, Any],
-        rows: list[dict[str, str]],
-        config: dict[str, Any],
-    ) -> list[tuple[Path, np.ndarray]]:
-        """Re-crop every labeled panel with the new ROI, decoding images in parallel."""
-
-        def _recrop(row: dict[str, str]) -> tuple[Path, np.ndarray]:
-            source_path = Path(row.get("source_path", ""))
-            image_path = Path(row.get("image_path", ""))
-            if not source_path.is_file():
-                raise ValueError(
-                    f"cannot update ROI: labeled source image is missing: {source_path}"
-                )
-            if image_path.is_absolute() or ".." in image_path.parts:
-                raise ValueError(f"cannot update ROI: unsafe label image path: {image_path}")
-            image = load_image_for(source_path, config).image
-            panel, _ = extract_thermal_roi(image, config)
-            return session["output_dir"] / image_path, panel
-
-        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
-            return list(pool.map(_recrop, rows))
-
-    def update_roi(
-        self,
-        session_id: str,
-        x: int,
-        y: int,
-        width: int,
-        height: int,
-        save: bool = False,
-    ) -> dict[str, Any]:
-        session = self.get_annotation_session(session_id)
-        try:
-            roi = {
-                "x": int(x),
-                "y": int(y),
-                "width": int(width),
-                "height": int(height),
-            }
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid ROI coordinates: {exc}") from exc
-        if roi["x"] < 0 or roi["y"] < 0 or roi["width"] <= 0 or roi["height"] <= 0:
-            raise ValueError("ROI coordinates must be non-negative with positive size")
-        index = session["index"]
-        candidate = dict(session["config"])
-        candidate["thermal_roi"] = {
-            **session["config"]["thermal_roi"],
-            **roi,
-            # Explicit coordinates take precedence over centered mode.
-            "mode": "fixed",
-        }
-        extract_thermal_roi(self._image_at(session, index), candidate)
-        roi_box = (roi["x"], roi["y"], roi["width"], roi["height"])
-        session["image_rois"][index] = roi_box
-        self._clear_image_cache(session)
-        if save:
-            source_key = _source_key(session["paths"][index])
-            current_row = next(
-                (
-                    row
-                    for row in load_image_annotations(session["roi_database_path"])
-                    if row["source_path"]
-                    and _source_key(Path(row["source_path"])) == source_key
-                ),
-                None,
-            )
-            updated = self._recrop_batch(session, [current_row], candidate) if current_row else []
-            for destination, panel in updated:
-                write_png(destination, panel)
-            save_image_roi(
-                session["roi_database_path"],
-                self._image_path_key(session, index),
-                roi_box,
-            )
-            return {
-                "updated_labels": len(updated),
-                **self.render_annotation(session, original=False),
-            }
-        return self.render_annotation(session, original=False)
 
     def predict(
         self,

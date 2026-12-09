@@ -12,7 +12,7 @@ import yaml
 
 from decision import STATUS_LABELS_ZH, decide_focus_quality
 from image_io import ImageData
-from thermal_roi import ThermalBox, detect_black_border_roi, extract_thermal_roi
+from thermal_roi import ThermalBox, extract_thermal_roi
 
 INFERENCE_BATCH_SIZE = 16
 
@@ -45,14 +45,7 @@ class InferenceEngine:
         self, image_data: ImageData, image_name: str
     ) -> tuple[dict[str, Any], np.ndarray, ThermalBox]:
         """Extract a panel and create the per-image result metadata."""
-        thermal_box = detect_black_border_roi(image_data.image)
-        if thermal_box is None:
-            thermal_image, thermal_box = extract_thermal_roi(
-                image_data.image, self.config
-            )
-        else:
-            x, y, width, height = thermal_box
-            thermal_image = image_data.image[y : y + height, x : x + width].copy()
+        thermal_image, thermal_box = extract_thermal_roi(image_data.image)
         result: dict[str, Any] = {
             "image": image_name,
             "status": "uncertain",

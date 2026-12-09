@@ -97,11 +97,6 @@ class AnnotationSaveResponse(TypedDict):
     current: AnnotationStatus
 
 
-class AnnotationRoiResponse(TypedDict):
-    updated_labels: int
-    current: AnnotationStatus
-
-
 class TrainingJob(TypedDict):
     job_id: str
     status: str
@@ -233,21 +228,6 @@ def register_public_apis(
         return {
             "saved": result["saved"],
             "skipped": result["skipped"],
-            "current": service.annotation_status(session_id),
-        }
-
-    def update_annotation_roi(
-        session_id: str,
-        x: int,
-        y: int,
-        width: int,
-        height: int,
-        save: bool = False,
-    ) -> AnnotationRoiResponse:
-        """Preview or save the current image's thermal crop coordinates."""
-        result = service.update_roi(session_id, x, y, width, height, save)
-        return {
-            "updated_labels": result.get("updated_labels", 0),
             "current": service.annotation_status(session_id),
         }
 
@@ -469,23 +449,6 @@ def register_public_apis(
                 "label（保存的类别）和 source_path（原图路径）；已标注图片跳过时为 null。"
                 "skipped：已标注图片被跳过时为 true，正常保存时为 null。"
                 "current：当前图片状态对象，字段定义与 /annotation_status 相同。"
-            ),
-        )
-        _register_api(
-            update_annotation_roi,
-            "update_annotation_roi",
-            "预览当前图片热区裁剪坐标，或保存坐标并重裁该图片已有标注。",
-            input_descriptions=(
-                "session_id：由 /start_annotation 返回的会话 ID。",
-                "x：热区左上角横坐标，非负像素值。",
-                "y：热区左上角纵坐标，非负像素值。",
-                "width：热区宽度，正整数像素值。",
-                "height：热区高度，正整数像素值。",
-                "save：是否保存坐标；false（默认）只预览，true 会持久化坐标并重裁当前图片已有标注。",
-            ),
-            output_description=(
-                "updated_labels：本次因热区变更而重新裁剪的已有标注数；"
-                "current：使用新热区的当前图片状态对象，字段定义与 /annotation_status 相同。"
             ),
         )
 

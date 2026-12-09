@@ -19,14 +19,7 @@ def _write_image(path: Path, value: int = 100) -> None:
 
 
 def _config() -> dict[str, object]:
-    return {
-        "image": {"max_dimension": 12000, "float_range": None},
-        "thermal_roi": {
-            "mode": "centered",
-            "width": 16,
-            "height": 16,
-        },
-    }
+    return {"image": {"max_dimension": 12000, "float_range": None}}
 
 
 def _store(tmp_path: Path) -> tuple[DatasetVersionStore, Path]:

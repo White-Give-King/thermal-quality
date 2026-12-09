@@ -6,11 +6,7 @@ from gradio.routes import App
 
 import app as app_entrypoint
 import webui_service
-from webui.annotation_tab import (
-    _bounded_roi,
-    _roi_input_updates,
-    _selected_gallery_index,
-)
+from webui.annotation_tab import _selected_gallery_index
 from webui.app import create_demo, create_ui
 
 demo = create_demo(enable_annotation=True, enable_training=True)
@@ -71,7 +67,7 @@ def test_main_accepts_custom_port(monkeypatch) -> None:
 def test_annotation_page_and_apis_require_startup_flag() -> None:
     annotation_apis = {
         "/start_annotation", "/annotation_status", "/navigate_annotation",
-        "/claim_next_unlabeled", "/save_annotation", "/update_annotation_roi",
+        "/claim_next_unlabeled", "/save_annotation",
     }
     for enabled in (False, True):
         ui = create_ui(enable_annotation=enabled)
@@ -149,7 +145,6 @@ def test_gradio_page_is_served_and_callbacks_are_registered() -> None:
         "/start_annotation",
         "/start_training",
         "/training_status",
-        "/update_annotation_roi",
         "/upload_images",
     } == set(demo.get_api_info()["named_endpoints"])
 
@@ -207,16 +202,14 @@ def test_dataset_version_buttons_have_compact_and_prominent_sizes() -> None:
         if item["type"] == "button"
     }
 
-    assert buttons["刷新"]["size"] == "md"
-    assert buttons["刷新"]["min_width"] == 115
+    assert buttons["刷新列表"]["size"] == "md"
+    assert buttons["刷新列表"]["min_width"] == 115
     assert buttons["无法删除"]["interactive"] is False
     assert buttons["导入并创建新版本"]["size"] == "md"
     assert buttons["导入并创建新版本"]["min_width"] == 180
-    assert buttons["回档到所选版本"]["size"] == "md"
-    assert buttons["回档到所选版本"]["min_width"] == 115
     assert buttons["无法删除"]["size"] == "md"
     assert buttons["无法删除"]["min_width"] == 115
-    assert "version-rollback-button" in buttons["回档到所选版本"]["elem_classes"]
+    assert "切换版本" not in buttons
 
 
 def test_dataset_version_training_details_are_at_the_bottom() -> None:
@@ -237,7 +230,7 @@ def test_dataset_version_training_details_are_at_the_bottom() -> None:
     assert training_details > component_index("file", "label", "模糊（defocused）图片")
 
 
-def test_delete_current_version_prompts_and_switches_automatically(tmp_path, monkeypatch) -> None:
+def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkeypatch) -> None:
     import asyncio
 
     import cv2
@@ -254,7 +247,7 @@ def test_delete_current_version_prompts_and_switches_automatically(tmp_path, mon
     store = DatasetVersionStore(data_root, data_root)
     store.import_labeled_images(
         {"sharp": [image]},
-        config={"thermal_roi": {"mode": "centered", "width": 16, "height": 16}},
+        config={},
         max_upload_bytes=1024 * 1024,
     )
     service = webui_service.WebUIService()
@@ -266,6 +259,26 @@ def test_delete_current_version_prompts_and_switches_automatically(tmp_path, mon
     _, _, delete_button = callbacks["refresh_versions"](str(data_root))
     assert delete_button.value == "删除所选版本"
     assert delete_button.interactive is True
+    activate_event = events["activate_selected_version"]
+    assert {event for _, event in activate_event.targets} == {"input"}
+    activation_session = SessionState(ui)
+    activation_session[activate_event.inputs[0]._id] = str(data_root)
+    asyncio.run(
+        ui.process_api(
+            events["refresh_versions"], [None], state=activation_session
+        )
+    )
+    activated = asyncio.run(
+        ui.process_api(activate_event, [None, 1], state=activation_session)
+    )
+    assert activated["data"][0]["value"] == 1
+    assert "已切换版本" in activated["data"][1]
+    assert store.status()["active_version"] == 1
+    asyncio.run(
+        ui.process_api(activate_event, [None, 2], state=activation_session)
+    )
+    assert store.status()["active_version"] == 2
+
     delete = callbacks["delete_version"]
     _, cancelled_message, _, _ = delete(str(data_root), 2, False)
     assert "已取消删除" in cancelled_message
@@ -561,7 +574,6 @@ def test_business_apis_are_named_and_page_events_are_not_published() -> None:
         "/start_annotation",
         "/start_training",
         "/training_status",
-        "/update_annotation_roi",
         "/upload_images",
     } == set(named_endpoints)
 
@@ -623,13 +635,6 @@ def test_all_named_apis_document_parameters_and_responses() -> None:
     ]["description"]
     assert "claimed_by_other" in annotation_response
     assert "image_size" in annotation_response
-    roi_parameters = {
-        parameter["parameter_name"]: parameter["python_type"]["description"]
-        for parameter in named_endpoints["/update_annotation_roi"]["parameters"]
-    }
-    assert "只预览" in roi_parameters["save"]
-    assert "重裁" in roi_parameters["save"]
-
     field_descriptions = {
         "/list_models": (
             "runs_dir", "models", "path", "dataset", "workspace", "modified",
@@ -663,7 +668,6 @@ def test_all_named_apis_document_parameters_and_responses() -> None:
         ),
         "/claim_next_unlabeled": ("claimed", "current"),
         "/save_annotation": ("saved", "skipped", "current"),
-        "/update_annotation_roi": ("updated_labels", "current"),
     }
     for api_name, field_names in field_descriptions.items():
         description = named_endpoints[api_name]["returns"][0]["python_type"]["description"]
@@ -832,49 +836,16 @@ def test_gallery_selection_refreshes_thumbnails_and_index_mapping(monkeypatch) -
     assert outputs[-1] == [4, 5, 6]
 
 
-def test_roi_input_limits_follow_image_edges_and_clamp_values() -> None:
-    assert _bounded_roi(90, 70, 40, 30, 100, 80) == (60, 50, 40, 30)
-    assert _bounded_roi(-5, -2, 0, 0, 100, 80) == (0, 0, 1, 1)
-
-    x_update, y_update, width_update, height_update = _roi_input_updates(
-        60, 50, 40, 30
-    )
-    assert [update["value"] for update in (x_update, y_update, width_update, height_update)] == [
-        60,
-        50,
-        40,
-        30,
-    ]
-    assert all(
-        "minimum" not in update and "maximum" not in update
-        for update in (x_update, y_update, width_update, height_update)
-    )
-    callbacks = [
-        item
+def test_annotation_page_has_no_manual_roi_controls() -> None:
+    labels = {
+        item["props"].get("label") for item in demo.config["components"]
+    }
+    assert not {"x", "y", "width", "height"} & labels
+    assert not any(
+        item.fn.__name__ in {"update_roi", "constrain_roi_inputs"}
         for item in demo.fns.values()
-        if item.fn.__name__ == "constrain_roi_inputs"
-    ]
-    assert len(callbacks) == 4
-    assert all(len(callback.inputs) == 5 for callback in callbacks)
-    assert all(len(callback.outputs) == 4 for callback in callbacks)
-
-
-def test_roi_input_validation_callbacks_are_not_public_endpoints() -> None:
-    endpoints = demo.get_api_info()["named_endpoints"]
-
-    assert "/predict_images" in endpoints
-    assert not any("constrain_roi_inputs" in endpoint for endpoint in endpoints)
-
-
-def test_roi_coordinate_accepts_values_beyond_a_previous_image_bound() -> None:
-    roi_y = next(
-        component
-        for component in demo.blocks.values()
-        if getattr(component, "label", None) == "y"
     )
-
-    assert roi_y.maximum is None
-    assert roi_y.preprocess(1975) == 1975
+    assert "/update_annotation_roi" not in demo.get_api_info()["named_endpoints"]
 
 
 def test_annotation_gallery_provides_preview_without_separate_image_view() -> None:

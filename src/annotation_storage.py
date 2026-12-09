@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
-import re
 import sqlite3
-import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -16,20 +13,6 @@ import numpy as np
 from decision import LABELS
 
 ROI_DATABASE_FILENAME = "annotations.sqlite3"
-
-
-def _create_roi_table(connection: sqlite3.Connection) -> None:
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS image_rois (
-            image_path TEXT PRIMARY KEY,
-            x INTEGER NOT NULL CHECK (x >= 0),
-            y INTEGER NOT NULL CHECK (y >= 0),
-            width INTEGER NOT NULL CHECK (width > 0),
-            height INTEGER NOT NULL CHECK (height > 0)
-        )
-        """
-    )
 
 
 def _create_annotation_table(connection: sqlite3.Connection) -> None:
@@ -43,62 +26,6 @@ def _create_annotation_table(connection: sqlite3.Connection) -> None:
         )
         """
     )
-
-
-def load_image_rois(
-    database_path: str | Path,
-) -> dict[str, tuple[int, int, int, int]]:
-    """Load per-image crop boxes from a workspace database, creating it if needed."""
-    target = Path(database_path)
-    try:
-        with closing(sqlite3.connect(target)) as connection, connection:
-            _create_roi_table(connection)
-            rows = connection.execute(
-                "SELECT image_path, x, y, width, height FROM image_rois"
-            ).fetchall()
-    except sqlite3.Error as exc:
-        raise OSError(f"could not read ROI database {target}: {exc}") from exc
-    return {
-        str(image_path): (int(x), int(y), int(width), int(height))
-        for image_path, x, y, width, height in rows
-    }
-
-
-def save_image_roi(
-    database_path: str | Path,
-    image_path: str,
-    roi: tuple[int, int, int, int],
-) -> None:
-    """Persist one image's XYWH crop box in its workspace database."""
-    if not image_path:
-        raise ValueError("image path key cannot be empty")
-    if (
-        len(roi) != 4
-        or any(isinstance(value, bool) or not isinstance(value, int) for value in roi)
-        or roi[0] < 0
-        or roi[1] < 0
-        or roi[2] <= 0
-        or roi[3] <= 0
-    ):
-        raise ValueError("ROI must contain non-negative offsets and positive dimensions")
-    target = Path(database_path)
-    try:
-        with closing(sqlite3.connect(target)) as connection, connection:
-            _create_roi_table(connection)
-            connection.execute(
-                """
-                INSERT INTO image_rois (image_path, x, y, width, height)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(image_path) DO UPDATE SET
-                    x = excluded.x,
-                    y = excluded.y,
-                    width = excluded.width,
-                    height = excluded.height
-                """,
-                (image_path, *roi),
-            )
-    except sqlite3.Error as exc:
-        raise OSError(f"could not write ROI database {target}: {exc}") from exc
 
 
 def save_image_annotation(
@@ -150,76 +77,6 @@ def load_image_annotations(database_path: str | Path) -> list[dict[str, str]]:
         {"image_path": str(image_path), "label": str(label), "source_path": str(source_path)}
         for image_path, label, source_path in rows
     ]
-
-
-def save_roi_coordinates(config_path: str | Path, roi: tuple[int, int, int, int]) -> None:
-    """Write explicit ROI values into YAML and switch the mode to ``fixed``."""
-    target = Path(config_path)
-    text = target.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    section_start = next(
-        (index for index, line in enumerate(lines) if re.match(r"^thermal_roi\s*:", line)),
-        None,
-    )
-    if section_start is None:
-        raise ValueError(f"configuration has no thermal_roi section: {target}")
-    section_end = next(
-        (
-            index
-            for index in range(section_start + 1, len(lines))
-            if re.match(r"^[^\s#][^:]*\s*:", lines[index])
-        ),
-        len(lines),
-    )
-    keys = dict(zip(("x", "y", "width", "height"), roi, strict=True))
-    pattern = re.compile(r"^(\s+)(x|y|width|height|mode)(\s*:\s*)([^#]*?)(\s*#.*)?$")
-    indent = "  "
-    present: set[str] = set()
-    for index in range(section_start + 1, section_end):
-        line_ending = (
-            "\r\n" if lines[index].endswith("\r\n")
-            else "\n" if lines[index].endswith("\n")
-            else ""
-        )
-        content = lines[index][:-len(line_ending)] if line_ending else lines[index]
-        match = pattern.match(content)
-        if not match:
-            continue
-        key = match.group(2)
-        indent = match.group(1)
-        present.add(key)
-        comment = match.group(5) or ""
-        comment_suffix = f" {comment.lstrip()}" if comment else ""
-        value = "fixed" if key == "mode" else str(keys[key])
-        lines[index] = (
-            f"{match.group(1)}{key}{match.group(3)}{value}{comment_suffix}{line_ending}"
-        )
-    missing = [name for name in ("mode", "x", "y", "width", "height") if name not in present]
-    if missing:
-        if section_end > 0 and not lines[section_end - 1].endswith(("\n", "\r")):
-            lines[section_end - 1] += "\n"
-        inserts = [
-            f"{indent}{name}: {'fixed' if name == 'mode' else keys[name]}\n"
-            for name in missing
-        ]
-        lines[section_end:section_end] = inserts
-
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            newline="",
-            dir=target.parent,
-            delete=False,
-        ) as stream:
-            temporary_path = Path(stream.name)
-            stream.writelines(lines)
-        os.replace(temporary_path, target)
-    except OSError:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
-        raise
 
 
 def write_png(path: str | Path, image: np.ndarray) -> None:
