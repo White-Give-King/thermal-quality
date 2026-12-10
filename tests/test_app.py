@@ -7,7 +7,7 @@ from gradio.routes import App
 import app as app_entrypoint
 import webui_service
 from webui.annotation_tab import _selected_gallery_index
-from webui.app import create_demo, create_ui
+from webui.app import APP_VERSION, create_demo, create_ui
 
 demo = create_demo(enable_annotation=True, enable_training=True)
 
@@ -125,6 +125,7 @@ def test_gradio_page_is_served_and_callbacks_are_registered() -> None:
     page = client.get("/")
     assert page.status_code == 200
     assert "红外热图清晰度与对焦质量" in page.text
+    assert f"v{APP_VERSION}" in page.text
 
     component_labels = {
         item["props"].get("label") for item in demo.config["components"]

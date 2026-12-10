@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from importlib.metadata import version
+
 import gradio as gr
 
 from webui.annotation_tab import build_annotation_tab
@@ -12,6 +14,8 @@ from webui.public_api import register_public_apis
 from webui.training_tab import build_training_tab
 from webui_service import WebUIService
 
+APP_VERSION = version("thermal-focus-quality")
+
 
 def create_ui(*, enable_annotation: bool = False, enable_training: bool = False) -> gr.Blocks:
     """Create the Gradio interface backed by the in-process service layer."""
@@ -19,7 +23,10 @@ def create_ui(*, enable_annotation: bool = False, enable_training: bool = False)
     with gr.Blocks(
         title="红外热图清晰度与对焦质量",
     ) as demo:
-        gr.Markdown("# 红外热图清晰度与对焦质量", elem_classes=["app-title"])
+        gr.Markdown(
+            f'# 红外热图清晰度与对焦质量 <span class="app-version">v{APP_VERSION}</span>',
+            elem_classes=["app-title"],
+        )
         gr.Markdown(
             "本地红外图像对焦质量的标注、推理与训练工具",
             elem_classes=["app-subtitle"],
@@ -49,6 +56,13 @@ _CSS = """
 .app-title h1 {
     margin: 0 0 2px 0;
     font-size: 24px;
+}
+.app-version {
+    margin-left: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    opacity: 0.6;
+    vertical-align: middle;
 }
 .app-subtitle,
 .app-subtitle p {
