@@ -74,10 +74,57 @@ def test_detect_black_border_roi_uses_vertical_scale_as_crop_boundary() -> None:
 
     roi = detect_thermal_roi(image)
 
-    assert roi == (0, 0, 245, 200)
+    assert roi == (0, 0, 268, 200)
     crop, detected_box = extract_thermal_roi(image)
     assert detected_box == roi
-    assert np.array_equal(crop, image[:, :245])
+    assert np.array_equal(crop, image[:, :268])
+
+
+def test_detect_black_border_roi_trims_bottom_left_corner_text() -> None:
+    image = np.full((200, 320, 3), (30, 10, 20), dtype=np.uint8)
+    image[:, :220] = (20, 20, 40)
+    image[25:175, 10:210] = (20, 180, 220)
+    image[25:190, 280:296] = 240
+    cv2.putText(
+        image,
+        "CAMERA",
+        (5, 196),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    roi = detect_thermal_roi(image)
+
+    assert roi is not None
+    assert roi[2] == 268
+    assert roi[3] < 190
+    crop, detected_box = extract_thermal_roi(image)
+    assert detected_box == roi
+    assert not np.any(np.all(crop[-16:, :100] > 220, axis=2))
+
+
+def test_extract_thermal_roi_trims_corner_text_without_detected_panel() -> None:
+    image = np.full((200, 320, 3), 80, dtype=np.uint8)
+    cv2.putText(
+        image,
+        "CAMERA",
+        (5, 196),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    assert detect_thermal_roi(image) is None
+    crop, box = extract_thermal_roi(image)
+
+    assert box[:3] == (0, 0, 320)
+    assert 170 < box[3] < 190
+    assert crop.shape == (box[3], 320, 3)
 
 
 def test_empty_and_invalid_images_are_rejected() -> None:

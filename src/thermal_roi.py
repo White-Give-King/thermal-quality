@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 ThermalBox: TypeAlias = tuple[int, int, int, int]
-ROI_ALGORITHM_VERSION = "automatic-border-scale-v1"
+ROI_ALGORITHM_VERSION = "automatic-border-scale-v2"
 
 
 def _validate_image(image: NDArray[np.generic]) -> None:
@@ -20,6 +20,87 @@ def _validate_image(image: NDArray[np.generic]) -> None:
         raise ValueError("image must be gray, BGR, or BGRA")
     if not np.issubdtype(image.dtype, np.number) or not np.isfinite(image).all():
         raise ValueError("image must contain finite numeric pixels")
+
+
+def _trim_bottom_corner_text(
+    image: NDArray[np.generic], roi: ThermalBox
+) -> ThermalBox:
+    """Trim a detected low-saturation text watermark from a panel's bottom-left."""
+    x, y, width, height = roi
+    if width < 40 or height < 40:
+        return roi
+
+    panel = image[y : y + height, x : x + width]
+    if panel.ndim == 2 or panel.shape[2] == 1:
+        if panel.ndim == 3:
+            panel = panel[:, :, 0]
+        saturation = np.zeros(panel.shape, dtype=np.uint8)
+        value = np.clip(panel, 0, 255).astype(np.uint8)
+    else:
+        hsv = cv2.cvtColor(
+            np.clip(panel[:, :, :3], 0, 255).astype(np.uint8),
+            cv2.COLOR_BGR2HSV,
+        )
+        saturation = hsv[:, :, 1]
+        value = hsv[:, :, 2]
+
+    search_top = int(height * 0.85)
+    search_width = int(width * 0.35)
+    strip = (
+        (saturation[search_top:, :search_width] <= 50)
+        & (value[search_top:, :search_width] >= 140)
+    ).astype(np.uint8)
+    strip_height = strip.shape[0]
+    if strip_height == 0 or strip.size == 0:
+        return roi
+
+    kernel = np.ones(
+        (
+            max(1, int(np.ceil(height / 400))),
+            max(1, int(np.ceil(width / 500))),
+        ),
+        dtype=np.uint8,
+    )
+    strip = cv2.morphologyEx(strip, cv2.MORPH_CLOSE, kernel)
+    component_count, _, stats, _ = cv2.connectedComponentsWithStats(
+        strip, connectivity=8
+    )
+    if component_count <= 1:
+        return roi
+
+    minimum_component_height = max(3, int(np.ceil(height * 0.01)))
+    maximum_component_height = max(
+        minimum_component_height + 1, int(np.ceil(height * 0.06))
+    )
+    candidates = [
+        tuple(int(value) for value in stat)
+        for stat in stats[1:]
+        if stat[cv2.CC_STAT_WIDTH] <= int(width * 0.12)
+        and minimum_component_height
+        <= stat[cv2.CC_STAT_HEIGHT]
+        <= maximum_component_height
+        and stat[cv2.CC_STAT_AREA] >= max(8, int(width * height * 0.000015))
+        and stat[cv2.CC_STAT_TOP] + stat[cv2.CC_STAT_HEIGHT]
+        >= int(strip_height * 0.75)
+    ]
+    if len(candidates) < 5:
+        return roi
+
+    candidate_left = min(stat[cv2.CC_STAT_LEFT] for stat in candidates)
+    candidate_right = max(
+        stat[cv2.CC_STAT_LEFT] + stat[cv2.CC_STAT_WIDTH]
+        for stat in candidates
+    )
+    if candidate_right - candidate_left < int(width * 0.12):
+        return roi
+
+    text_top = search_top + min(
+        stat[cv2.CC_STAT_TOP] for stat in candidates
+    )
+    padding = max(2, int(np.ceil(height * 0.008)))
+    if text_top - padding <= int(height * 0.85):
+        return roi
+    return (x, y, width, text_top - padding)
 
 
 def detect_thermal_roi(
@@ -54,7 +135,7 @@ def detect_thermal_roi(
     ):
         return None
     if x != 0 or y != 0 or roi_width != image_width or roi_height != image_height:
-        return (x, y, roi_width, roi_height)
+        return _trim_bottom_corner_text(image, (x, y, roi_width, roi_height))
 
     if image.ndim == 3 and image.shape[2] >= 3:
         luminance = (
@@ -120,14 +201,28 @@ def detect_thermal_roi(
         scale_candidates, key=lambda stat: stat[0]
     ):
         if scale_x >= int(image_width * 0.7) and panel_right <= scale_x:
-            panel_edge = (panel_right + scale_x) // 2
+            panel_edge = scale_x - max(
+                2, int(np.ceil(image_width * 0.035))
+            )
             if panel_edge >= minimum_panel_width:
-                return (0, 0, panel_edge, image_height)
+                return _trim_bottom_corner_text(
+                    image, (0, 0, panel_edge, image_height)
+                )
         scale_right = scale_x + scale_width
         if scale_right <= int(image_width * 0.3) and panel_x >= scale_right:
-            panel_edge = (scale_right + panel_x) // 2
+            panel_edge = scale_right + max(
+                2, int(np.ceil(image_width * 0.035))
+            )
             if image_width - panel_edge >= minimum_panel_width:
-                return (panel_edge, 0, image_width - panel_edge, image_height)
+                return _trim_bottom_corner_text(
+                    image,
+                    (
+                        panel_edge,
+                        0,
+                        image_width - panel_edge,
+                        image_height,
+                    ),
+                )
     return None
 
 
@@ -139,6 +234,7 @@ def extract_thermal_roi(
     roi = detect_thermal_roi(image)
     if roi is None:
         roi = (0, 0, int(image.shape[1]), int(image.shape[0]))
+        roi = _trim_bottom_corner_text(image, roi)
     x, y, width, height = roi
     return image[y : y + height, x : x + width].copy(), roi
 
