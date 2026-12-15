@@ -79,7 +79,7 @@ def build_annotation_tab(
         "图片会自动载入。点击缩略图查看大图，选择“清晰”或“不清晰”即可保存（可修改已有标签）并切换下一张；"
         "也可按 ← / → 切换上一张或下一张，按 ↑ 标注清晰，按 ↓ 标注不清晰。"
         "系统会尝试识别黑边和温度色标，未识别时按整图标注。"
-        "标注结果和热区裁剪图保存在 `data/images/`；完成后可创建数据集版本并排队训练。",
+        "标注结果和热区裁剪图保存在 `data/images/`。",
         elem_classes=["tab-hint"],
     )
     annotation_session = gr.State("")
@@ -158,13 +158,6 @@ def build_annotation_tab(
             interactive=False,
             elem_id="btn-defocused",
         )
-        create_version_button = gr.Button(
-            "创建版本并排队训练",
-            variant="primary",
-            size="lg",
-            scale=0,
-            min_width=260,
-        )
         original_view = gr.Checkbox(
             label="显示原图及热区框",
             value=False,
@@ -172,33 +165,6 @@ def build_annotation_tab(
             min_width=170,
             elem_classes=["plain-checkbox"],
         )
-    with gr.Row():
-        create_version_message = gr.Markdown()
-
-    def create_version(root: str) -> str:
-        try:
-            status = service.create_annotation_version(root)
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise gr.Error(f"创建数据集版本失败：{exc}") from exc
-        job = status["training_job"]
-        job_status = {
-            "queued": "排队中",
-            "running": "训练中",
-            "completed": "已完成",
-            "failed": "失败",
-        }.get(job["status"], job["status"])
-        return (
-            f'数据集版本 v{status["active_version"]:04d} 已创建；'
-            f'训练任务：{job_status}（ID：`{job["job_id"]}`）。'
-            "可在“数据集版本”页查看进度。"
-        )
-
-    create_version_button.click(
-        create_version,
-        inputs=data_root.root,
-        outputs=create_version_message,
-        api_name=False,
-    )
     annotation_view_outputs = [
         annotation_gallery,
         annotation_filename,

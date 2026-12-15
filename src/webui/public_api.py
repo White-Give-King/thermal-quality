@@ -297,7 +297,7 @@ def register_public_apis(
     _register_api(
         import_labeled_dataset,
         "import_labeled_dataset",
-        "按类别导入图片，创建数据集版本并自动排队训练；须先在标注页创建有效版本。",
+        "按类别导入图片，创建数据集版本并自动排队训练；须先有包含标注的有效版本。",
         input_descriptions=(
             "dataset_root：服务端已存在的数据集根目录绝对路径；两个图片列表均为空时，"
             "目录中须已有待提交的标注。",

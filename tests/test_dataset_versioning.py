@@ -128,7 +128,7 @@ def test_empty_dataset_requires_annotation_version_before_management_and_predict
         lambda: service.delete_dataset_version(data_root, 1),
         lambda: service.predict([tmp_path / "image.png"], str(tmp_path / "model.pt")),
     ):
-        with pytest.raises(ValueError, match="请先在图片标注页面创建版本"):
+        with pytest.raises(ValueError, match="请先准备包含已标注数据的基础版本"):
             operation()
     with pytest.raises(ValueError, match="尚无标注"):
         service.create_annotation_version(data_root)

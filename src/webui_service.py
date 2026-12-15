@@ -600,7 +600,7 @@ class WebUIService:
             if active and usable and status["active_version"] not in usable:
                 raise ValueError("当前数据集版本不可用，请切换到包含标注的版本。")
             if not usable:
-                raise ValueError("没有可用的数据集版本，请先在图片标注页面创建版本。")
+                raise ValueError("没有可用的数据集版本，请先准备包含已标注数据的基础版本。")
 
     def import_labeled_dataset(
         self,

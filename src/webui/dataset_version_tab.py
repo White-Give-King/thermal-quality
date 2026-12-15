@@ -21,7 +21,7 @@ def _version_display(status: dict[str, Any]) -> tuple[list[tuple[str, int]], str
     versions = status["versions"]
     assert isinstance(versions, list)
     if not versions or not any(record["sample_count"] > 0 for record in versions):
-        return [], "尚无有效版本，请先在图片标注页面创建数据集版本。"
+        return [], "尚无有效版本，请先准备包含已标注数据的基础版本。"
     active_version = int(status["active_version"])
     choices: list[tuple[str, int]] = []
     active_count = 0
@@ -64,7 +64,7 @@ def build_dataset_version_tab(
     tab: gr.Tab | None = None,
 ) -> None:
     gr.Markdown(
-        "`data/` 初始化为 v1。没有有效版本时，请先在图片标注页面创建版本。"
+        "`data/` 初始化为 v1。没有有效版本时，请先准备包含已标注数据的基础版本。"
         "导入图片创建并训练新版本；选择版本即可切换生效版本，删除版本会移除对应快照和训练产物，共享图片保留。",
         elem_classes=["tab-hint"],
     )

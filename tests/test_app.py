@@ -195,55 +195,22 @@ def test_dataset_versions_refresh_on_load_and_tab_selection() -> None:
     }
 
 
-def test_annotation_page_creates_version_and_unlocks_version_controls(
-    tmp_path, monkeypatch
-) -> None:
-    import cv2
-    import numpy as np
-    import pytest
-    from annotation_storage import save_image_annotation
-
-    data_root = tmp_path / "data"
-    data_root.mkdir()
-    service = webui_service.WebUIService()
-    monkeypatch.setattr("webui.app.WebUIService", lambda: service)
-    monkeypatch.setattr(webui_service, "load_config", lambda _: {})
-    monkeypatch.setattr(
-        service.jobs, "start",
-        lambda options, **kwargs: {
-            "job_id": "test", "status": "queued", "output": options["output"],
-        },
-    )
+def test_annotation_page_does_not_create_versions_or_queue_training() -> None:
     ui = create_ui(enable_annotation=True)
     callbacks = {item.fn.__name__: item.fn for item in ui.fns.values()}
+    buttons = {
+        item["props"].get("value")
+        for item in ui.config["components"]
+        if item["type"] == "button"
+    }
 
-    dropdown, message, _, import_button = callbacks["refresh_versions"](str(data_root))
-    assert "尚无有效版本" in message
-    assert dropdown.interactive is False
-    assert import_button.interactive is False
-    with pytest.raises(gr.Error, match="尚无标注"):
-        callbacks["create_version"](str(data_root))
-
-    crop = data_root / "images" / "crop.png"
-    crop.parent.mkdir()
-    assert cv2.imwrite(str(crop), np.full((16, 16, 3), 100, dtype=np.uint8))
-    save_image_annotation(
-        data_root / "annotations.sqlite3",
-        {"image_path": "images/crop.png", "label": "sharp", "source_path": str(crop)},
-    )
-    assert "v0002" in callbacks["create_version"](str(data_root))
-    dropdown, _, _, import_button = callbacks["refresh_versions"](str(data_root))
-    assert dropdown.interactive is True
-    assert import_button.interactive is True
+    assert "创建版本并排队训练" not in buttons
+    assert "导入并创建新版本" in buttons
+    assert "create_version" not in callbacks
 
 
 def test_annotation_progress_is_below_filename_and_above_controls() -> None:
     components = demo.config["components"]
-    create_id = next(
-        item["id"] for item in components
-        if item["type"] == "button"
-        and item["props"].get("value") == "创建版本并排队训练"
-    )
     label_id = next(
         item["id"] for item in components
         if item["type"] == "button" and item["props"].get("value") == "不清晰"
@@ -270,9 +237,13 @@ def test_annotation_progress_is_below_filename_and_above_controls() -> None:
         item for item in components if "nav-row" in item["props"].get("elem_classes", [])
     )
     nav = find_layout(demo.config["layout"], nav_row["id"])
-    assert find_layout(nav, create_id) is not None
     assert find_layout(nav, label_id) is not None
     assert find_layout(nav, counter["id"]) is None
+    assert not any(
+        item["type"] == "button"
+        and item["props"].get("value") == "创建版本并排队训练"
+        for item in components
+    )
     assert components.index(filename) + 1 == components.index(counter)
     assert components.index(counter) < components.index(nav_row)
 
@@ -298,7 +269,7 @@ def test_inference_page_and_api_reject_empty_version(tmp_path, monkeypatch) -> N
     ui = create_ui()
     callbacks = {item.fn.__name__: item.fn for item in ui.fns.values()}
     for callback in ("predict_automatically", "predict_api"):
-        with pytest.raises(gr.Error, match="请先在图片标注页面创建版本"):
+        with pytest.raises(gr.Error, match="请先准备包含已标注数据的基础版本"):
             callbacks[callback](["frame.png"])
 
 
@@ -791,7 +762,7 @@ def test_all_named_apis_document_parameters_and_responses() -> None:
 
 def test_import_api_documents_parameters_validation_and_training() -> None:
     endpoint = create_ui().get_api_info()["named_endpoints"]["/import_labeled_dataset"]
-    assert "须先在标注页创建有效版本" in endpoint["description"]
+    assert "须先有包含标注的有效版本" in endpoint["description"]
     parameters = {
         p["parameter_name"]: p["python_type"]["description"]
         for p in endpoint["parameters"]
