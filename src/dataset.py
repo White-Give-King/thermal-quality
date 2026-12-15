@@ -46,6 +46,8 @@ def load_annotations(
         frame[column] = frame[column].str.strip()
     invalid = sorted(set(frame["label"]) - ALLOWED_LABELS)
     if invalid:
+        if "borderline" in invalid:
+            raise ValueError("旧临界标注不能用于二分类，请先重新标注为清晰或不清晰")
         raise ValueError(f"illegal labels: {invalid}; allowed labels are {sorted(ALLOWED_LABELS)}")
     if (frame["image_path"] == "").any():
         raise ValueError("image_path must be non-empty for every sample")

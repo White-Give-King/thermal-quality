@@ -13,7 +13,6 @@ def summarize(y_true: list[str], y_pred: list[str]) -> dict[str, object]:
     defocused_pred = np.asarray([label == "defocused" for label in y_pred], dtype=bool)
     sharp_true = np.asarray([label == "sharp" for label in y_true], dtype=bool)
     sharp_pred = np.asarray([label == "sharp" for label in y_pred], dtype=bool)
-    borderline_pred = np.asarray([label == "borderline" for label in y_pred], dtype=bool)
     uncertain = np.asarray([label == "uncertain" for label in y_pred], dtype=bool)
     report_labels = [*CLASSES, "uncertain"]
     report = classification_report(
@@ -38,5 +37,5 @@ def summarize(y_true: list[str], y_pred: list[str]) -> dict[str, object]:
         "sharp_false_reject_rate": float(
             np.sum(sharp_true & ~sharp_pred) / max(np.sum(sharp_true), 1)
         ),
-        "review_rate": float(np.mean(borderline_pred | uncertain)),
+        "review_rate": float(np.mean(uncertain)),
     }

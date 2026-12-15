@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import pytest
 
-from annotation_storage import save_image_annotation
+from annotation_storage import save_image_annotation, save_panel_label
 from dataset import load_annotations
 from dataset_versioning import DatasetVersionStore
 from webui_service import WebUIService, _validate_training_options
@@ -26,6 +26,149 @@ def _store(tmp_path: Path) -> tuple[DatasetVersionStore, Path]:
     data_root = tmp_path / "data"
     data_root.mkdir(parents=True)
     return DatasetVersionStore(data_root, data_root), data_root
+
+
+def _seed_baseline(data_root: Path) -> None:
+    crop = data_root / "images" / "baseline.png"
+    _write_image(crop, 5)
+    save_image_annotation(
+        data_root / "annotations.sqlite3",
+        {"image_path": "images/baseline.png", "label": "sharp", "source_path": str(crop)},
+    )
+
+
+def test_legacy_borderline_relabel_preserves_snapshot_and_enables_new_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import webui_service
+
+    data_root = tmp_path / "data"
+    source = data_root / "images_source" / "frame.png"
+    _write_image(source)
+    save_panel_label(
+        data_root, data_root / "annotations.sqlite3", source, "sharp",
+        np.full((16, 16, 3), 100, dtype=np.uint8),
+    )
+    with sqlite3.connect(data_root / "annotations.sqlite3") as connection:
+        connection.execute("UPDATE image_annotations SET label = 'borderline'")
+    monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
+    service = WebUIService()
+    monkeypatch.setattr(
+        service.jobs, "start",
+        lambda options, **kwargs: {
+            "job_id": "test", "status": "queued", "output": options["output"],
+        },
+    )
+
+    session = service.start_annotation(data_root)
+    assert service.annotation_status(session["session_id"])["label"] is None
+    with pytest.raises(ValueError, match="旧的临界标注"):
+        service.create_annotation_version(data_root)
+    assert service.save_label(session["session_id"], "defocused")["saved"]["label"] == "defocused"
+    status = service.create_annotation_version(data_root)
+    assert status["active_version"] == 2
+    old_db = data_root / "dataset_versions" / "versions" / "v0001" / "annotations.sqlite3"
+    new_db = data_root / "dataset_versions" / "versions" / "v0002" / "annotations.sqlite3"
+    with sqlite3.connect(old_db) as connection:
+        assert connection.execute("SELECT label FROM image_annotations").fetchone()[0] == "borderline"
+    assert load_annotations(new_db, image_root=data_root / "dataset_versions" / "assets")["label"].tolist() == ["defocused"]
+
+
+def test_snapshot_with_unresolved_legacy_labels_cannot_be_published(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import webui_service
+
+    data_root = tmp_path / "data"
+    database = data_root / "annotations.sqlite3"
+    for index in range(2):
+        source = data_root / "images_source" / f"frame-{index}.png"
+        _write_image(source, 50 + index)
+        save_panel_label(data_root, database, source, "sharp", np.full((16, 16, 3), 50 + index, dtype=np.uint8))
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE image_annotations SET label = 'borderline'")
+    store = DatasetVersionStore(data_root, data_root)
+    store.ensure_initialized()
+    with sqlite3.connect(database) as connection:
+        connection.execute("DELETE FROM image_annotations")
+
+    monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
+    service = WebUIService()
+    monkeypatch.setattr(
+        service.jobs, "start",
+        lambda options, **kwargs: {
+            "job_id": "test", "status": "queued", "output": options["output"],
+        },
+    )
+    session = service.start_annotation(data_root)["session_id"]
+    service.save_label(session, "sharp")
+    with pytest.raises(ValueError, match="1 条旧临界标注"):
+        service.create_annotation_version(data_root)
+    assert store.status()["active_version"] == 1
+    service.save_label(session, "defocused")
+    assert service.create_annotation_version(data_root)["active_version"] == 2
+
+
+def test_empty_dataset_requires_annotation_version_before_management_and_prediction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import webui_service
+
+    project = tmp_path / "project"
+    data_root = project / "data"
+    data_root.mkdir(parents=True)
+    monkeypatch.setattr(webui_service, "ROOT", project)
+    monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
+    service = WebUIService()
+    assert service.dataset_version_status(data_root)["versions"][0]["sample_count"] == 0
+
+    for operation in (
+        lambda: service.import_labeled_dataset(data_root, {}),
+        lambda: service.activate_dataset_version(data_root, 1),
+        lambda: service.delete_dataset_version(data_root, 1),
+        lambda: service.predict([tmp_path / "image.png"], str(tmp_path / "model.pt")),
+    ):
+        with pytest.raises(ValueError, match="请先在图片标注页面创建版本"):
+            operation()
+    with pytest.raises(ValueError, match="尚无标注"):
+        service.create_annotation_version(data_root)
+
+
+def test_annotation_version_queues_training_and_unlocks_management(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import webui_service
+
+    project = tmp_path / "project"
+    data_root = project / "data"
+    data_root.mkdir(parents=True)
+    monkeypatch.setattr(webui_service, "ROOT", project)
+    monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
+    service = WebUIService()
+    service.dataset_version_status(data_root)
+    crop = data_root / "images" / "crop.png"
+    _write_image(crop)
+    save_image_annotation(
+        data_root / "annotations.sqlite3",
+        {"image_path": "images/crop.png", "label": "sharp", "source_path": str(crop)},
+    )
+    queued = []
+    monkeypatch.setattr(
+        service.jobs, "start",
+        lambda options, **kwargs: queued.append((options, kwargs))
+        or {"job_id": "test", "status": "queued", "output": options["output"]},
+    )
+
+    result = service.create_annotation_version(data_root)
+    assert result["active_version"] == 2
+    assert result["versions"][1]["sample_count"] == 1
+    assert queued[0][1] == {"enqueue": True}
+    service.require_dataset_version(data_root, active=True)
+
+    service.activate_dataset_version(data_root, 1)
+    with pytest.raises(ValueError, match="请切换到包含标注的版本"):
+        service.require_dataset_version(data_root, active=True)
+    service.activate_dataset_version(data_root, 2)
 
 
 def test_import_creates_immutable_incrementing_versions_and_rolls_back(tmp_path: Path) -> None:
@@ -50,7 +193,7 @@ def test_import_creates_immutable_incrementing_versions_and_rolls_back(tmp_path:
     next_image = tmp_path / "borderline.png"
     _write_image(next_image, 20)
     third = store.import_labeled_images(
-        {"borderline": [next_image]}, config=_config(), max_upload_bytes=1024 * 1024
+        {"defocused": [next_image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
     assert third["active_version"] == 3
     assert third["latest_version"] == 3
@@ -75,7 +218,7 @@ def test_delete_removes_non_active_snapshot_without_reusing_version_numbers(
         {"sharp": [first_image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
     store.import_labeled_images(
-        {"borderline": [second_image]}, config=_config(), max_upload_bytes=1024 * 1024
+        {"defocused": [second_image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
 
     result = store.delete(2)
@@ -173,7 +316,7 @@ def test_import_rejects_duplicate_and_invalid_images_without_new_version(tmp_pat
     )
     with pytest.raises(ValueError, match="duplicate image"):
         store.import_labeled_images(
-            {"borderline": [image]}, config=_config(), max_upload_bytes=1024 * 1024
+            {"defocused": [image]}, config=_config(), max_upload_bytes=1024 * 1024
         )
     assert store.status()["latest_version"] == 2
 
@@ -228,7 +371,7 @@ def test_version_import_publishes_new_annotations_from_data_root(tmp_path: Path)
         data_root / "annotations.sqlite3",
         {
             "image_path": "images/annotated.png",
-            "label": "borderline",
+            "label": "defocused",
             "source_path": str(source),
         },
     )
@@ -243,7 +386,7 @@ def test_version_import_publishes_new_annotations_from_data_root(tmp_path: Path)
     frame = load_annotations(database, image_root=image_root)
     assert version == 2
     assert len(frame) == 2
-    assert set(frame["label"]) == {"sharp", "borderline"}
+    assert set(frame["label"]) == {"sharp", "defocused"}
     assert status["versions"][0]["sample_count"] == 0
 
 
@@ -270,6 +413,7 @@ def test_training_uses_the_active_dataset_snapshot(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(webui_service, "ROOT", project)
     data_root = project / "data"
     data_root.mkdir(parents=True)
+    _seed_baseline(data_root)
     incoming = tmp_path / "incoming.png"
     _write_image(incoming)
     monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
@@ -309,6 +453,7 @@ def test_import_queues_each_created_version_even_after_rollback(tmp_path: Path, 
 
     data_root = tmp_path / "data"
     data_root.mkdir()
+    _seed_baseline(data_root)
     incoming = tmp_path / "first.png"
     later = tmp_path / "second.png"
     _write_image(incoming, 40)
@@ -354,6 +499,7 @@ def test_import_reports_when_created_version_cannot_be_queued(tmp_path: Path, mo
 
     data_root = tmp_path / "data"
     data_root.mkdir()
+    _seed_baseline(data_root)
     incoming = tmp_path / "first.png"
     _write_image(incoming)
     monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
@@ -375,6 +521,7 @@ def test_service_deletes_version_and_training_output_but_rejects_busy_version(
 
     data_root = tmp_path / "data"
     data_root.mkdir()
+    _seed_baseline(data_root)
     first = tmp_path / "first.png"
     second = tmp_path / "second.png"
     _write_image(first, 10)
@@ -391,7 +538,7 @@ def test_service_deletes_version_and_training_output_but_rejects_busy_version(
         },
     )
     service.import_labeled_dataset(data_root, {"sharp": [first]})
-    service.import_labeled_dataset(data_root, {"borderline": [second]})
+    service.import_labeled_dataset(data_root, {"defocused": [second]})
     service.activate_dataset_version(data_root, 1)
 
     monkeypatch.setattr(

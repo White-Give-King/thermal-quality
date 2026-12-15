@@ -64,8 +64,9 @@ def build_annotation_tab(
     gr.Markdown(
         "打开页面后会自动载入 `data/` 中的原始图片。"
         "点击下方缩略图可放大预览，"
-        "点击「清晰 / 临界 / 模糊」保存标注并切换到下一张，"
-        "也可按 ← 清晰、↑ 临界、→ 模糊快速标注；"
+        "点击「清晰 / 不清晰」保存标注并切换到下一张，"
+        "标注后可创建数据集版本并自动排队训练；"
+        "也可按 ← 清晰、→ 不清晰快速标注；"
         "每张图片由程序自动识别黑边或温度色标；未识别时保留整图，"
         "标签与热区裁剪图写入 `data/images/`。",
         elem_classes=["tab-hint"],
@@ -126,17 +127,8 @@ def build_annotation_tab(
             interactive=False,
             elem_id="btn-sharp",
         )
-        quick_borderline = gr.Button(
-            "临界",
-            variant="secondary",
-            size="lg",
-            scale=0,
-            min_width=110,
-            interactive=False,
-            elem_id="btn-borderline",
-        )
         quick_defocused = gr.Button(
-            "模糊",
+            "不清晰",
             variant="stop",
             size="lg",
             scale=0,
@@ -144,11 +136,11 @@ def build_annotation_tab(
             interactive=False,
             elem_id="btn-defocused",
         )
-        annotation_counter = gr.Markdown(
-            "打开页面后自动载入。",
-            elem_id="annotation-counter",
-            elem_classes=["status-text"],
-            scale=1,
+        create_version_button = gr.Button(
+            "创建数据集版本并训练",
+            variant="primary",
+            size="lg",
+            scale=0,
             min_width=260,
         )
         original_view = gr.Checkbox(
@@ -158,6 +150,32 @@ def build_annotation_tab(
             min_width=170,
             elem_classes=["plain-checkbox"],
         )
+    with gr.Row():
+        annotation_counter = gr.Markdown(
+            "打开页面后自动载入。",
+            elem_id="annotation-counter",
+            elem_classes=["status-text"],
+        )
+        create_version_message = gr.Markdown()
+
+    def create_version(root: str) -> str:
+        try:
+            status = service.create_annotation_version(root)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise gr.Error(f"创建数据集版本失败：{exc}") from exc
+        job = status["training_job"]
+        return (
+            f'已创建 v{status["active_version"]:04d}，训练任务状态：'
+            f'{job["status"]}，任务 ID：`{job["job_id"]}`。'
+            "请到数据集版本页面查看训练结果。"
+        )
+
+    create_version_button.click(
+        create_version,
+        inputs=data_root.root,
+        outputs=create_version_message,
+        api_name=False,
+    )
     annotation_view_outputs = [
         annotation_gallery,
         annotation_counter,
@@ -170,7 +188,6 @@ def build_annotation_tab(
         next_button,
         next_unlabeled_button,
         quick_sharp,
-        quick_borderline,
         quick_defocused,
     ]
 
@@ -312,14 +329,6 @@ def build_annotation_tab(
 
     quick_sharp.click(
         lambda session, original: label_image(session, "sharp", original),
-        inputs=[annotation_session, original_view],
-        outputs=annotation_view_outputs,
-        api_name=False,
-    )
-    quick_borderline.click(
-        lambda session, original: label_image(
-            session, "borderline", original
-        ),
         inputs=[annotation_session, original_view],
         outputs=annotation_view_outputs,
         api_name=False,

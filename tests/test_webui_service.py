@@ -270,8 +270,9 @@ def test_training_workspace_rejects_path_traversal(tmp_path, monkeypatch) -> Non
         _validate_training_options({"workspace_name": ".."})
 
 
-def test_prediction_requires_an_existing_model(tmp_path) -> None:
+def test_prediction_requires_an_existing_model(tmp_path, monkeypatch) -> None:
     service = WebUIService()
+    monkeypatch.setattr(service, "require_dataset_version", lambda *args, **kwargs: None)
     with pytest.raises(FileNotFoundError, match="checkpoint does not exist"):
         service.predict(
             [str(tmp_path / "image.png")],
@@ -321,7 +322,7 @@ def test_prediction_file_returns_real_model_result_and_previews(monkeypatch, tmp
 
         def forward(self, images: torch.Tensor) -> torch.Tensor:
             self.batch_sizes.append(images.shape[0])
-            return torch.tensor((5.0, 0.0, 0.0), device=images.device).repeat(
+            return torch.tensor((5.0, 0.0), device=images.device).repeat(
                 images.shape[0], 1
             )
 
@@ -367,6 +368,7 @@ def test_prediction_file_returns_real_model_result_and_previews(monkeypatch, tmp
     invalid_image_path.write_bytes(b"not an image")
 
     service = WebUIService()
+    monkeypatch.setattr(service, "require_dataset_version", lambda *args, **kwargs: None)
     response = service.predict(
         [image_path, invalid_image_path, second_image_path],
         model=str(checkpoint),
@@ -463,7 +465,7 @@ def test_web_annotation_workspace_navigate_and_label(monkeypatch, tmp_path) -> N
     assert repeated["index"] == 1
     service.navigate(repeated["session_id"], 0)
     updated = service.save_label(
-        repeated["session_id"], label="borderline", advance=False
+        repeated["session_id"], label="defocused", advance=False
     )
     assert updated["saved"] is None
     assert updated["skipped"] is True
@@ -518,7 +520,7 @@ def test_annotation_queue_assigns_distinct_images_across_web_sessions(
 
     first_saved = service.save_label(first["session_id"], "sharp")
     assert first_saved["index"] == 2
-    service.save_label(second["session_id"], "borderline", advance=False)
+    service.save_label(second["session_id"], "defocused", advance=False)
     service.save_label(first["session_id"], "defocused")
     first_session = service.get_annotation_session(first["session_id"])
     claim_key = service._annotation_claim_key(first_session, 3)
@@ -534,7 +536,6 @@ def test_annotation_queue_assigns_distinct_images_across_web_sessions(
     assert len(annotations) == 4
     assert {row["label"] for row in annotations} == {
         "sharp",
-        "borderline",
         "defocused",
     }
 
@@ -909,7 +910,7 @@ def test_webui_runs_training_subprocess_to_checkpoint(tmp_path) -> None:
     image_dir = tmp_path / "images"
     image_dir.mkdir()
     rows = []
-    for label, blur in (("sharp", 0.0), ("borderline", 1.2), ("defocused", 4.0)):
+    for label, blur in (("sharp", 0.0), ("defocused", 4.0)):
         for index in range(15):
             image = np.full((64, 48, 3), 100, dtype=np.uint8)
             cv2.rectangle(image, (8, 8), (39, 55), (220, 160, 40), 2)

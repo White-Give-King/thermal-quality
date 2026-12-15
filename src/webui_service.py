@@ -580,7 +580,44 @@ class WebUIService:
                 )
             return status
 
+    def require_dataset_version(
+        self, dataset_root: str | Path, *, active: bool = False
+    ) -> None:
+        with self._dataset_version_lock:
+            store = self._dataset_version_store(dataset_root)
+            status = store.status()
+            usable = [
+                record["version"]
+                for record in status["versions"]
+                if record["sample_count"] > 0
+                and (
+                    store.versions_dir
+                    / f'v{record["version"]:04d}'
+                    / ROI_DATABASE_FILENAME
+                ).is_file()
+            ]
+            if active and usable and status["active_version"] not in usable:
+                raise ValueError("当前数据集版本不可用，请切换到包含标注的版本。")
+            if not usable:
+                raise ValueError("没有可用的数据集版本，请先在图片标注页面创建版本。")
+
     def import_labeled_dataset(
+        self,
+        dataset_root: str | Path,
+        files_by_label: Mapping[str, Sequence[str | Path]],
+    ) -> dict[str, Any]:
+        with self._dataset_version_lock:
+            self.require_dataset_version(dataset_root)
+            return self._create_dataset_version(dataset_root, files_by_label)
+
+    def create_annotation_version(self, dataset_root: str | Path) -> dict[str, Any]:
+        with self._dataset_version_lock:
+            database = Path(dataset_root).expanduser().resolve() / ROI_DATABASE_FILENAME
+            if not database.is_file() or not load_image_annotations(database):
+                raise ValueError("尚无标注，请先标注图片。")
+            return self._create_dataset_version(dataset_root, {})
+
+    def _create_dataset_version(
         self,
         dataset_root: str | Path,
         files_by_label: Mapping[str, Sequence[str | Path]],
@@ -609,6 +646,7 @@ class WebUIService:
         version: int,
     ) -> dict[str, Any]:
         with self._dataset_version_lock:
+            self.require_dataset_version(dataset_root)
             self._dataset_version_store(dataset_root).activate(version)
             return self.dataset_version_status(dataset_root)
 
@@ -621,6 +659,7 @@ class WebUIService:
             raise ValueError("dataset version must be an integer")
         with self._dataset_version_lock:
             root = Path(dataset_root).expanduser().resolve()
+            self.require_dataset_version(root)
             store = self._dataset_version_store(root)
             runs_root = root / "runs"
             if runs_root.is_symlink():
@@ -684,6 +723,7 @@ class WebUIService:
             for row in load_image_annotations(session["roi_database_path"])
             if row["source_path"]
         })
+        labels = {source: label for source, label in labels.items() if label in LABELS}
         session["labels"] = labels
         return labels
 
@@ -1103,6 +1143,8 @@ class WebUIService:
     ) -> dict[str, Any]:
         if not file_paths:
             raise ValueError("select at least one image")
+        with self._dataset_version_lock:
+            self.require_dataset_version(ROOT / "data", active=True)
         resolved_device = _device_name(device)
         model_path = Path(model).expanduser().resolve()
         if not model_path.is_file():

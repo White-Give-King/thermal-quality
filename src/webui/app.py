@@ -181,10 +181,8 @@ _HEAD_JS = """
 (function () {
     const targets = {
         'q': 'btn-sharp',
-        'w': 'btn-borderline',
         'e': 'btn-defocused',
         'ArrowLeft': 'btn-sharp',
-        'ArrowUp': 'btn-borderline',
         'ArrowDown': 'btn-previous',
         'ArrowRight': 'btn-defocused',
     };

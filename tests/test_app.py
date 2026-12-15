@@ -168,7 +168,6 @@ def test_inference_automatically_selects_model_and_device() -> None:
         "文件名",
         "Prediction",
         "sharp",
-        "borderline",
         "defocused",
         "错误",
     ]
@@ -194,6 +193,121 @@ def test_dataset_versions_refresh_on_load_and_tab_selection() -> None:
     assert {"load", "select"} <= {
         event for item in callbacks for _, event in item.targets
     }
+
+
+def test_annotation_page_creates_version_and_unlocks_version_controls(
+    tmp_path, monkeypatch
+) -> None:
+    import cv2
+    import numpy as np
+    import pytest
+    from annotation_storage import save_image_annotation
+
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    service = webui_service.WebUIService()
+    monkeypatch.setattr("webui.app.WebUIService", lambda: service)
+    monkeypatch.setattr(webui_service, "load_config", lambda _: {})
+    monkeypatch.setattr(
+        service.jobs, "start",
+        lambda options, **kwargs: {
+            "job_id": "test", "status": "queued", "output": options["output"],
+        },
+    )
+    ui = create_ui(enable_annotation=True)
+    callbacks = {item.fn.__name__: item.fn for item in ui.fns.values()}
+
+    dropdown, message, _, import_button = callbacks["refresh_versions"](str(data_root))
+    assert "尚无有效版本" in message
+    assert dropdown.interactive is False
+    assert import_button.interactive is False
+    with pytest.raises(gr.Error, match="尚无标注"):
+        callbacks["create_version"](str(data_root))
+
+    crop = data_root / "images" / "crop.png"
+    crop.parent.mkdir()
+    assert cv2.imwrite(str(crop), np.full((16, 16, 3), 100, dtype=np.uint8))
+    save_image_annotation(
+        data_root / "annotations.sqlite3",
+        {"image_path": "images/crop.png", "label": "sharp", "source_path": str(crop)},
+    )
+    assert "v0002" in callbacks["create_version"](str(data_root))
+    dropdown, _, _, import_button = callbacks["refresh_versions"](str(data_root))
+    assert dropdown.interactive is True
+    assert import_button.interactive is True
+
+
+def test_annotation_progress_is_below_controls_and_create_button() -> None:
+    components = demo.config["components"]
+    create_id = next(
+        item["id"] for item in components
+        if item["type"] == "button"
+        and item["props"].get("value") == "创建数据集版本并训练"
+    )
+    label_id = next(
+        item["id"] for item in components
+        if item["type"] == "button" and item["props"].get("value") == "不清晰"
+    )
+    counter_id = next(
+        item["id"] for item in components
+        if item["props"].get("elem_id") == "annotation-counter"
+    )
+
+    def find_layout(node, component_id):
+        if node["id"] == component_id:
+            return node
+        return next(
+            (result for child in node.get("children", [])
+             if (result := find_layout(child, component_id)) is not None),
+            None,
+        )
+
+    nav_row = next(
+        item for item in components if "nav-row" in item["props"].get("elem_classes", [])
+    )
+    nav = find_layout(demo.config["layout"], nav_row["id"])
+    assert find_layout(nav, create_id) is not None
+    assert find_layout(nav, label_id) is not None
+    assert find_layout(nav, counter_id) is None
+    def find_parent(node, component_id):
+        children = node.get("children", [])
+        if any(child["id"] == component_id for child in children):
+            return node
+        return next(
+            (result for child in children
+             if (result := find_parent(child, component_id)) is not None),
+            None,
+        )
+
+    parent = find_parent(demo.config["layout"], nav_row["id"])
+    rows = parent["children"]
+    nav_index = next(i for i, row in enumerate(rows) if row["id"] == nav_row["id"])
+    assert find_layout(rows[nav_index + 1], counter_id) is not None
+
+
+def test_annotation_controls_only_offer_binary_labels() -> None:
+    buttons = {
+        item["props"].get("value")
+        for item in demo.config["components"]
+        if item["type"] == "button"
+    }
+    assert {"清晰", "不清晰"} <= buttons
+    assert "临界" not in buttons
+    assert "btn-borderline" not in demo.head
+
+
+def test_inference_page_and_api_reject_empty_version(tmp_path, monkeypatch) -> None:
+    import pytest
+    import webui.inference_tab as inference_tab
+
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    monkeypatch.setattr(inference_tab, "ROOT", tmp_path)
+    ui = create_ui()
+    callbacks = {item.fn.__name__: item.fn for item in ui.fns.values()}
+    for callback in ("predict_automatically", "predict_api"):
+        with pytest.raises(gr.Error, match="请先在图片标注页面创建版本"):
+            callbacks[callback](["frame.png"])
 
 
 def test_dataset_version_buttons_have_compact_and_prominent_sizes() -> None:
@@ -228,7 +342,7 @@ def test_dataset_version_training_details_are_at_the_bottom() -> None:
         "code", "label", "所选版本训练状态和日志（刷新版本列表更新）"
     )
     assert training_details > component_index("button", "value", "导入并创建新版本")
-    assert training_details > component_index("file", "label", "模糊（defocused）图片")
+    assert training_details > component_index("file", "label", "不清晰（defocused）图片")
 
 
 def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkeypatch) -> None:
@@ -257,7 +371,7 @@ def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkey
     callbacks = {item.fn.__name__: item.fn for item in ui.fns.values()}
     events = {item.fn.__name__: item for item in ui.fns.values()}
 
-    _, _, delete_button = callbacks["refresh_versions"](str(data_root))
+    _, _, delete_button, _ = callbacks["refresh_versions"](str(data_root))
     assert delete_button.value == "删除所选版本"
     assert delete_button.interactive is True
     activate_event = events["activate_selected_version"]
@@ -281,7 +395,7 @@ def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkey
     assert store.status()["active_version"] == 2
 
     delete = callbacks["delete_version"]
-    _, cancelled_message, _, _ = delete(str(data_root), 2, False)
+    _, cancelled_message, _, _, _ = delete(str(data_root), 2, False)
     assert "已取消删除" in cancelled_message
     assert store.status()["active_version"] == 2
 
@@ -299,7 +413,9 @@ def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkey
     result = asyncio.run(
         ui.process_api(events["delete_version"], [None, 2, True], state=session)
     )
-    assert result["data"][0]["value"] == 1
+    assert result["data"][0]["value"] is None
+    assert result["data"][0]["interactive"] is False
+    assert result["data"][4]["interactive"] is False
     assert "自动切换到最近可用版本 v0001" in result["data"][1]
     assert store.status()["active_version"] == 1
     assert result["data"][3]["value"] == "无法删除"
@@ -423,6 +539,10 @@ def test_invalid_tiff_warns_without_blocking_inference(tmp_path, monkeypatch) ->
 def test_inference_results_use_english_labels_and_probability_columns(monkeypatch, tmp_path) -> None:
     annotated_image = object()
     monkeypatch.setattr(webui_service, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        webui_service.WebUIService, "require_dataset_version",
+        lambda self, *args, **kwargs: None,
+    )
     checkpoint = tmp_path / "data" / "runs" / "best.pt"
     checkpoint.parent.mkdir(parents=True)
     checkpoint.write_bytes(b"weights")
@@ -434,12 +554,11 @@ def test_inference_results_use_english_labels_and_probability_columns(monkeypatc
                 {
                     "filename": "frame.png",
                     "prediction": {
-                        "status": "borderline",
-                        "label_zh": "临界",
+                        "status": "defocused",
+                        "label_zh": "不清晰",
                         "probabilities": {
                             "sharp": 0.1,
-                            "borderline": 0.7,
-                            "defocused": 0.2,
+                            "defocused": 0.9,
                         },
                     },
                     "error": None,
@@ -456,12 +575,12 @@ def test_inference_results_use_english_labels_and_probability_columns(monkeypatc
     _, previews, rows = callback(["frame.png"])
 
     assert rows == [
-        ["frame.png", "borderline", "10.0%", "70.0%", "20.0%", ""]
+        ["frame.png", "defocused", "10.0%", "90.0%", ""]
     ]
     assert len(previews) == 1
     assert previews[0][0] is annotated_image
     assert previews[0][1] == (
-        "frame.png: 临界 (borderline) · sharp 10.0% · borderline 70.0% · defocused 20.0%"
+        "frame.png: 不清晰 (defocused) · sharp 10.0% · defocused 90.0%"
     )
 
 
@@ -470,6 +589,10 @@ def test_page_inference_uses_latest_best_and_auto_device_each_time(tmp_path, mon
     import pytest
 
     monkeypatch.setattr(webui_service, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        webui_service.WebUIService, "require_dataset_version",
+        lambda self, *args, **kwargs: None,
+    )
     calls = []
     monkeypatch.setattr(
         webui_service.WebUIService, "predict",
@@ -553,7 +676,7 @@ def test_inference_api_documentation_describes_request_and_response() -> None:
     assert "类别和最高概率" in return_labels[1]
     assert "各类别概率" in return_labels[1]
     assert "失败图片不展示" in return_labels[1]
-    assert "sharp/borderline/defocused/uncertain" in return_labels[2]
+    assert "sharp/defocused/uncertain" in return_labels[2]
     assert "softmax 概率百分比〔未校准〕" in return_labels[2]
     assert "错误列显示原因" in return_labels[2]
 
@@ -600,7 +723,6 @@ def test_business_apis_are_named_and_page_events_are_not_published() -> None:
     ] == [
         "dataset_root",
         "sharp_files",
-        "borderline_files",
         "defocused_files",
     ]
     delete_parameters = named_endpoints["/delete_dataset_version"]["parameters"]
@@ -677,7 +799,7 @@ def test_all_named_apis_document_parameters_and_responses() -> None:
 
 def test_import_api_documents_parameters_validation_and_training() -> None:
     endpoint = create_ui().get_api_info()["named_endpoints"]["/import_labeled_dataset"]
-    assert endpoint["description"] == "按类别导入图片，创建数据集版本并自动排队训练。"
+    assert "须先在标注页创建有效版本" in endpoint["description"]
     parameters = {
         p["parameter_name"]: p["python_type"]["description"]
         for p in endpoint["parameters"]
@@ -686,8 +808,7 @@ def test_import_api_documents_parameters_validation_and_training() -> None:
     assert "待提交的标注" in parameters["dataset_root"]
     for key, label in (
         ("sharp_files", "清晰"),
-        ("borderline_files", "临界"),
-        ("defocused_files", "模糊"),
+        ("defocused_files", "不清晰"),
     ):
         assert label in parameters[key]
         assert "空列表" in parameters[key]
@@ -969,6 +1090,6 @@ def test_annotation_counter_has_room_for_status_text() -> None:
         and item["props"].get("elem_id") == "annotation-counter"
     )
 
-    assert counter["props"]["min_width"] == 260
+    assert counter["props"]["elem_classes"] == ["status-text"]
     assert "#annotation-counter p {" in demo.css
     assert "overflow-wrap: anywhere;" in demo.css

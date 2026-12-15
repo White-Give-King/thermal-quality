@@ -12,7 +12,7 @@ from decision import LABELS
 from image_io import load_image_for
 from inference import load_config
 from webui.api_docs import describe_api_component
-from webui_service import MAX_UPLOAD_BYTES, WebUIService
+from webui_service import MAX_UPLOAD_BYTES, ROOT, WebUIService
 
 
 def list_models(service: WebUIService) -> list[dict[str, Any]]:
@@ -54,7 +54,7 @@ def build_inference_tab(
     tab: gr.Tab | None = None,
 ) -> gr.Markdown:
     gr.Markdown(
-        "每次推理自动使用最新的 best.pt 模型；CUDA 可用时使用 CUDA，否则使用 CPU。"
+        "当前生效版本须包含标注。每次推理自动使用最新的 best.pt 模型；CUDA 可用时使用 CUDA，否则使用 CPU。"
         "支持多选批量推理，低于配置置信度阈值时显示「无法确定」。",
         elem_classes=["tab-hint"],
     )
@@ -125,8 +125,8 @@ def build_inference_tab(
     )
     prediction_results = gr.Dataframe(
         label=(
-            "分类结果表（每张输入图片一行；Prediction 为 sharp/borderline/"
-            "defocused/uncertain；sharp、borderline、defocused 列为 softmax 概率百分比"
+            "分类结果表（每张输入图片一行；Prediction 为 sharp/"
+            "defocused/uncertain；sharp、defocused 列为 softmax 概率百分比"
             "〔未校准〕；失败时概率和预测留空，错误列显示原因）"
         ),
         headers=["文件名", "Prediction", *LABELS, "错误"],
@@ -250,6 +250,10 @@ def build_inference_tab(
     def predict_automatically(files: list[str] | None):
         if not files:
             raise gr.Error("请先选择至少一张图片。")
+        try:
+            service.require_dataset_version(ROOT / "data", active=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise gr.Error(str(exc)) from exc
         models = list_models(service)
         model = default_model_path(models)
         if model is None:
@@ -274,7 +278,7 @@ def build_inference_tab(
         inputs=[prediction_files],
         outputs=[prediction_message, prediction_gallery, prediction_results],
         api_name="predict_images",
-        api_description="自动使用最新 best.pt 和可用设备，对图片进行热区裁剪和清晰度三分类。",
+        api_description="自动使用最新 best.pt 和可用设备，对图片进行热区裁剪和清晰度二分类。",
     )
 
     return model_info

@@ -171,13 +171,11 @@ def register_public_apis(
     def import_labeled_dataset(
         dataset_root: str,
         sharp_files: list[FileData],
-        borderline_files: list[FileData],
         defocused_files: list[FileData],
     ) -> DatasetImportStatus:
         """Create a dataset version and queue its training with default options."""
         files_by_label = {
             "sharp": _uploaded_paths(sharp_files),
-            "borderline": _uploaded_paths(borderline_files),
             "defocused": _uploaded_paths(defocused_files),
         }
         return service.import_labeled_dataset(dataset_root, files_by_label)
@@ -299,13 +297,12 @@ def register_public_apis(
     _register_api(
         import_labeled_dataset,
         "import_labeled_dataset",
-        "按类别导入图片，创建数据集版本并自动排队训练。",
+        "按类别导入图片，创建数据集版本并自动排队训练；须先在标注页创建有效版本。",
         input_descriptions=(
-            "dataset_root：服务端已存在的数据集根目录绝对路径；三个图片列表均为空时，"
+            "dataset_root：服务端已存在的数据集根目录绝对路径；两个图片列表均为空时，"
             "目录中须已有待提交的标注。",
             "sharp_files：清晰、对焦正常的图片。" + file_info,
-            "borderline_files：清晰度临界或难以判断的图片。" + file_info,
-            "defocused_files：明显模糊、失焦的图片。" + file_info,
+            "defocused_files：不清晰、失焦的图片。" + file_info,
         ),
         output_description=(
             "active_version：新启用版本号；latest_version：最新版本号；versions：版本记录数组，"
@@ -407,7 +404,7 @@ def register_public_apis(
             output_description=(
                 "session_id：会话 ID；index：当前图片序号（从 1 开始）；total：图片总数；"
                 "filename：原图文件名；image_path：服务端原图路径；"
-                "label：已有标签（sharp、borderline、defocused）或 null（未标注）；"
+                "label：已有标签（sharp、defocused）或 null（未标注）；"
                 "claimed_by_other：是否已被其他会话领取；labeled_count：工作区已标注图片数；"
                 "roi：热区坐标对象，含左上角 x、y 和宽高 width、height（像素）；"
                 "image_size：原图尺寸对象，含 width、height（像素）。"
@@ -441,7 +438,7 @@ def register_public_apis(
             "保存当前图片的清晰度标签，可选择自动领取下一张图片。",
             input_descriptions=(
                 "session_id：由 /start_annotation 返回的会话 ID。",
-                "label：类别，只能是 sharp（清晰）、borderline（临界）或 defocused（失焦）。",
+                "label：类别，只能是 sharp（清晰）或 defocused（不清晰）。",
                 "advance：保存后是否自动领取下一张未标注图片，布尔值，默认 true。",
             ),
             output_description=(

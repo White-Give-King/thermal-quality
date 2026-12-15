@@ -85,7 +85,7 @@ def _write_annotation_database(path: Path, frame: pd.DataFrame) -> None:
             """
             CREATE TABLE image_annotations (
                 image_path TEXT PRIMARY KEY,
-                label TEXT NOT NULL CHECK (label IN ('sharp', 'borderline', 'defocused')),
+                label TEXT NOT NULL CHECK (label IN ('sharp', 'defocused')),
                 source_path TEXT NOT NULL DEFAULT '',
                 annotated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
@@ -131,7 +131,7 @@ def main() -> int:
     except ValueError as exc:
         raise SystemExit(
             f"cannot create train/validation/test splits: {exc}. "
-            "Add enough labeled examples for all three focus-quality classes."
+            "Add enough labeled examples for both focus-quality classes."
         ) from exc
     args.output.mkdir(parents=True, exist_ok=True)
     for name, split in (("train", splits.train), ("validation", splits.validation), ("test", splits.test)):

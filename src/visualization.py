@@ -13,7 +13,6 @@ from thermal_roi import ThermalBox, draw_thermal_roi
 
 STATUS_COLORS = {
     "sharp": (0, 180, 0),
-    "borderline": (0, 190, 230),
     "defocused": (0, 0, 220),
 }
 FALLBACK_COLOR = (140, 140, 140)

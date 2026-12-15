@@ -16,7 +16,7 @@ def _image_data(image: np.ndarray) -> ImageData:
 
 class SharpPredictor(torch.nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
-        return torch.tensor((5.0, 0.0, 0.0), device=images.device).repeat(images.shape[0], 1)
+        return torch.tensor((5.0, 0.0), device=images.device).repeat(images.shape[0], 1)
 
 
 def test_missing_classifier_is_uncertain_and_never_fabricates_focus_quality() -> None:
@@ -79,7 +79,7 @@ def test_predict_batch_keeps_order_and_isolates_bad_images() -> None:
         def forward(self, images: torch.Tensor) -> torch.Tensor:
             self.batch_sizes.append(images.shape[0])
             return torch.tensor(
-                ((5.0, 0.0, 0.0), (0.0, 5.0, 0.0)), device=images.device
+                ((5.0, 0.0), (0.0, 5.0)), device=images.device
             )[: images.shape[0]]
 
     predictor = OrderedPredictor()
@@ -105,7 +105,7 @@ def test_predict_batch_keeps_order_and_isolates_bad_images() -> None:
     third = outcomes[2]
     assert not isinstance(third, Exception)
     assert third[0]["image"] == "third.png"
-    assert third[0]["status"] == "borderline"
+    assert third[0]["status"] == "defocused"
 
 
 def test_predict_batch_caps_model_batches_and_keeps_all_results() -> None:
@@ -116,7 +116,7 @@ def test_predict_batch_caps_model_batches_and_keeps_all_results() -> None:
 
         def forward(self, images: torch.Tensor) -> torch.Tensor:
             self.batch_sizes.append(images.shape[0])
-            return torch.tensor((5.0, 0.0, 0.0), device=images.device).repeat(
+            return torch.tensor((5.0, 0.0), device=images.device).repeat(
                 images.shape[0], 1
             )
 

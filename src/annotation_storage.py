@@ -29,7 +29,7 @@ def _create_annotation_table(connection: sqlite3.Connection) -> None:
 
 
 def save_image_annotation(
-    database_path: str | Path, annotation: dict[str, str]
+    database_path: str | Path, annotation: dict[str, str], *, allow_legacy: bool = False
 ) -> None:
     """Persist one label and its source/crop paths in the workspace database."""
     image_path = annotation.get("image_path", "")
@@ -38,7 +38,7 @@ def save_image_annotation(
     relative_path = Path(image_path)
     if not image_path or relative_path.is_absolute() or ".." in relative_path.parts:
         raise ValueError("annotation image_path must stay inside the output directory")
-    if label not in LABELS:
+    if label not in LABELS and not (allow_legacy and label == "borderline"):
         raise ValueError(f"unsupported focus-quality label: {label}")
     if not source_path:
         raise ValueError("annotation source_path cannot be empty")
@@ -47,6 +47,12 @@ def save_image_annotation(
     try:
         with closing(sqlite3.connect(target)) as connection, connection:
             _create_annotation_table(connection)
+            if not allow_legacy:
+                connection.execute(
+                    "DELETE FROM image_annotations "
+                    "WHERE source_path = ? AND label = 'borderline' AND image_path != ?",
+                    (str(Path(source_path).resolve()), relative_path.as_posix()),
+                )
             connection.execute(
                 """
                 INSERT INTO image_annotations (image_path, label, source_path)

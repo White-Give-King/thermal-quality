@@ -157,6 +157,7 @@ class DatasetVersionStore:
                                 else destination.resolve()
                             ),
                         },
+                        allow_legacy=True,
                     )
                     sample_count += 1
 
@@ -312,6 +313,8 @@ class DatasetVersionStore:
             if pending_database.is_file()
             else []
         )
+        if any(row["label"] not in LABELS for row in pending_rows):
+            raise ValueError("存在旧的临界标注，请先重新标注为清晰或不清晰。")
         prepared: list[tuple[Path, str, str, str, str, np.ndarray]] = []
         roi_token = hashlib.sha256(ROI_ALGORITHM_VERSION.encode("utf-8")).hexdigest()[:12]
 
@@ -432,6 +435,14 @@ class DatasetVersionStore:
                 new_hashes.add(digest)
 
             with closing(sqlite3.connect(database)) as connection, connection:
+                unresolved = connection.execute(
+                    "SELECT COUNT(*) FROM image_annotations WHERE label NOT IN (?, ?)",
+                    LABELS,
+                ).fetchone()[0]
+                if unresolved:
+                    raise ValueError(
+                        f"当前版本有 {unresolved} 条旧临界标注，请先重新标注。"
+                    )
                 sample_count = int(
                     connection.execute("SELECT COUNT(*) FROM image_annotations").fetchone()[0]
                 )

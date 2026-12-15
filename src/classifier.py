@@ -29,9 +29,9 @@ ARCHITECTURES = (
     "resnet18",
 )
 DEFAULT_ARCHITECTURE = "mobilenet_v3_small"
-MODEL_VERSION = f"{DEFAULT_ARCHITECTURE}-thermal-focus-quality-1"
+MODEL_VERSION = f"{DEFAULT_ARCHITECTURE}-thermal-focus-quality-2"
 ARCHITECTURE_MODEL_VERSIONS = {
-    architecture: f"{architecture}-thermal-focus-quality-1"
+    architecture: f"{architecture}-thermal-focus-quality-2"
     for architecture in ARCHITECTURES
 }
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -125,7 +125,10 @@ def load_classifier(
         raise ValueError("checkpoint must contain model_state_dict and class metadata")
     classes = tuple(payload.get("classes", ()))
     if classes != CLASSES:
-        raise ValueError(f"checkpoint classes must be {CLASSES}, got {classes}")
+        raise ValueError(
+            f"checkpoint classes must be {CLASSES}, got {classes}; "
+            "旧三分类模型不能用于二分类，请重新训练模型"
+        )
     architecture = str(payload.get("architecture", DEFAULT_ARCHITECTURE))
     if architecture not in ARCHITECTURES:
         raise ValueError(

@@ -99,7 +99,7 @@ def test_classify_panels_uses_one_forward_pass_and_keeps_per_image_results() -> 
         def forward(self, images: torch.Tensor) -> torch.Tensor:
             self.batch_sizes.append(images.shape[0])
             return torch.tensor(
-                ((5.0, 0.0, 0.0), (0.0, 5.0, 0.0)), device=images.device
+                ((5.0, 0.0), (0.0, 5.0)), device=images.device
             )[: images.shape[0]]
 
     model = BatchPredictor()
@@ -121,3 +121,13 @@ def test_classify_panels_uses_one_forward_pass_and_keeps_per_image_results() -> 
 def test_build_classifier_rejects_unknown_architecture() -> None:
     with pytest.raises(ValueError, match="unsupported architecture"):
         build_classifier(architecture="unknown")
+
+
+def test_three_class_checkpoint_is_rejected(tmp_path) -> None:
+    checkpoint = tmp_path / "old.pt"
+    torch.save(
+        {"model_state_dict": {}, "classes": ["sharp", "borderline", "defocused"]},
+        checkpoint,
+    )
+    with pytest.raises(ValueError, match="旧三分类模型"):
+        load_classifier(checkpoint)

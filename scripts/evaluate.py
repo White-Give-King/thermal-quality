@@ -64,7 +64,6 @@ def main() -> int:
         "task": "thermal_focus_quality",
         "class_semantics": {
             "sharp": "image details and target contours are clearly defined",
-            "borderline": "focus quality is borderline and should be reviewed",
             "defocused": "image details and contours are visibly blurred or defocused",
         },
         "mean_inference_latency_ms": float(np.mean(durations_ms)),

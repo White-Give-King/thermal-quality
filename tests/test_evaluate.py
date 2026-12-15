@@ -6,44 +6,42 @@ from scripts.evaluate import summarize
 
 def test_evaluation_counts_uncertain_prediction_as_focus_miss_and_review() -> None:
     report = summarize(
-        ["defocused", "sharp", "borderline"],
-        ["uncertain", "defocused", "borderline"],
+        ["defocused", "sharp", "sharp"],
+        ["uncertain", "defocused", "sharp"],
     )
     assert report["confusion_matrix_labels"] == [
         "sharp",
-        "borderline",
         "defocused",
         "uncertain",
     ]
     assert report["confusion_matrix"] == [
-        [0, 0, 1, 0],
-        [0, 1, 0, 0],
-        [0, 0, 0, 1],
-        [0, 0, 0, 0],
+        [1, 1, 0],
+        [0, 0, 1],
+        [0, 0, 0],
     ]
     assert report["defocused_miss_rate"] == 1.0
-    assert report["sharp_false_reject_rate"] == 1.0
-    assert report["review_rate"] == pytest.approx(2 / 3)
+    assert report["sharp_false_reject_rate"] == 0.5
+    assert report["review_rate"] == pytest.approx(1 / 3)
 
 
 def test_threshold_calibration_reports_validation_error_and_review_metrics() -> None:
     result = calibrate_predictions(
-        ["sharp", "borderline", "defocused"],
+        ["sharp", "sharp", "defocused"],
         [
             {
                 "predicted_class": "sharp",
                 "confidence": 0.9,
-                "probabilities": {"sharp": 0.9, "borderline": 0.05, "defocused": 0.05},
+                "probabilities": {"sharp": 0.9, "defocused": 0.1},
             },
             {
-                "predicted_class": "borderline",
+                "predicted_class": "sharp",
                 "confidence": 0.55,
-                "probabilities": {"sharp": 0.2, "borderline": 0.55, "defocused": 0.25},
+                "probabilities": {"sharp": 0.55, "defocused": 0.45},
             },
             {
                 "predicted_class": "defocused",
                 "confidence": 0.8,
-                "probabilities": {"sharp": 0.1, "borderline": 0.1, "defocused": 0.8},
+                "probabilities": {"sharp": 0.2, "defocused": 0.8},
             },
         ],
         baseline_threshold=0.6,

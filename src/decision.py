@@ -5,12 +5,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-LABELS = ("sharp", "borderline", "defocused")
+LABELS = ("sharp", "defocused")
 CLASSES = frozenset(LABELS)
 STATUS_LABELS_ZH = {
     "sharp": "清晰，对焦正常",
-    "borderline": "临界状态",
-    "defocused": "模糊或失焦",
+    "defocused": "不清晰",
     "uncertain": "无法确定",
 }
 
@@ -26,7 +25,7 @@ def decide_focus_quality(
     *,
     confidence_threshold: float = 0.45,
 ) -> Decision:
-    """Interpret a three-class focus prediction using a confidence threshold."""
+    """Interpret a binary focus prediction using a confidence threshold."""
     if not math.isfinite(confidence_threshold) or not 0 <= confidence_threshold <= 1:
         raise ValueError("confidence_threshold must be in [0, 1]")
     if prediction is None:
