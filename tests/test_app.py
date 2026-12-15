@@ -237,20 +237,24 @@ def test_annotation_page_creates_version_and_unlocks_version_controls(
     assert import_button.interactive is True
 
 
-def test_annotation_progress_is_below_controls_and_create_button() -> None:
+def test_annotation_progress_is_below_filename_and_above_controls() -> None:
     components = demo.config["components"]
     create_id = next(
         item["id"] for item in components
         if item["type"] == "button"
-        and item["props"].get("value") == "创建数据集版本并训练"
+        and item["props"].get("value") == "创建版本并排队训练"
     )
     label_id = next(
         item["id"] for item in components
         if item["type"] == "button" and item["props"].get("value") == "不清晰"
     )
-    counter_id = next(
-        item["id"] for item in components
+    counter = next(
+        item for item in components
         if item["props"].get("elem_id") == "annotation-counter"
+    )
+    filename = next(
+        item for item in components
+        if item["props"].get("elem_id") == "annotation-filename"
     )
 
     def find_layout(node, component_id):
@@ -268,21 +272,9 @@ def test_annotation_progress_is_below_controls_and_create_button() -> None:
     nav = find_layout(demo.config["layout"], nav_row["id"])
     assert find_layout(nav, create_id) is not None
     assert find_layout(nav, label_id) is not None
-    assert find_layout(nav, counter_id) is None
-    def find_parent(node, component_id):
-        children = node.get("children", [])
-        if any(child["id"] == component_id for child in children):
-            return node
-        return next(
-            (result for child in children
-             if (result := find_parent(child, component_id)) is not None),
-            None,
-        )
-
-    parent = find_parent(demo.config["layout"], nav_row["id"])
-    rows = parent["children"]
-    nav_index = next(i for i, row in enumerate(rows) if row["id"] == nav_row["id"])
-    assert find_layout(rows[nav_index + 1], counter_id) is not None
+    assert find_layout(nav, counter["id"]) is None
+    assert components.index(filename) + 1 == components.index(counter)
+    assert components.index(counter) < components.index(nav_row)
 
 
 def test_annotation_controls_only_offer_binary_labels() -> None:
@@ -905,7 +897,7 @@ def test_gallery_selection_maps_visible_thumbnail_to_absolute_image() -> None:
 def test_gallery_selection_rejects_stale_position() -> None:
     import pytest
 
-    with pytest.raises(ValueError, match="out of range"):
+    with pytest.raises(ValueError, match="缩略图位置已失效"):
         _selected_gallery_index([10, 11], 2)
 
 
@@ -918,7 +910,7 @@ def test_gallery_selection_refreshes_thumbnails_and_index_mapping(monkeypatch) -
         "index": 5,
         "total": 10,
         "labeled_count": 2,
-        "label": None,
+        "label": "sharp",
         "filename": "frame-6.png",
         "preview_errors": [],
         "roi": {"x": 0, "y": 0, "width": 1, "height": 1},
@@ -928,17 +920,24 @@ def test_gallery_selection_refreshes_thumbnails_and_index_mapping(monkeypatch) -
     monkeypatch.setattr(
         webui_service.WebUIService,
         "navigate",
-        lambda self, session_id, index: navigated_indices.append(index),
+        lambda self, session_id, index, *, current_only=False:
+            navigated_indices.append((index, current_only)) or gallery_result,
     )
     monkeypatch.setattr(
         webui_service.WebUIService,
         "get_annotation_session",
-        lambda self, session_id: object(),
+        lambda self, session_id: {
+            "output_dir": "C:/output",
+            "roi_database_path": "C:/output/annotations.sqlite3",
+            "index": 5,
+        },
     )
+    renders = []
     monkeypatch.setattr(
         webui_service.WebUIService,
         "render_annotation",
-        lambda self, session, *, original: gallery_result,
+        lambda self, session, *, original, previous=None, current_only=False:
+            renders.append((original, previous, current_only)) or gallery_result,
     )
     callback = next(
         item.fn for item in demo.fns.values() if item.fn.__name__ == "_select_neighbour"
@@ -951,11 +950,110 @@ def test_gallery_selection_refreshes_thumbnails_and_index_mapping(monkeypatch) -
         SimpleNamespace(index=2),
     )
 
-    assert navigated_indices == [5]
+    assert navigated_indices == [(5, True)]
+    assert renders == [(False, gallery_result, True)]
     assert outputs[0]["value"] == ["refreshed-thumbnail"]
     assert outputs[0]["selected_index"] == 1
     assert outputs[0]["preview"] is True
+    assert outputs[1] == "frame-6.png"
+    assert "frame-6.png" not in outputs[2]
+    assert "**第 6 / 10 张**" in outputs[2]
+    assert "已标注 **2 张**" in outputs[2]
+    assert "当前标签：**清晰**" in outputs[2]
+    assert "  \n**输出目录：** C:/output" in outputs[2]
+    assert "**标注库：** C:/output/annotations.sqlite3" in outputs[2]
     assert outputs[-1] == [4, 5, 6]
+
+
+def test_annotation_output_reuse_and_render_fallbacks() -> None:
+    import numpy as np
+    from webui.annotation_tab import _annotation_outputs
+
+    image = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
+    rendered = {
+        "gallery": [image],
+        "gallery_indices": [0],
+        "index": 0,
+        "total": 1,
+        "labeled_count": 1,
+        "label": "sharp",
+        "filename": "frame.png",
+        "preview_errors": [],
+    }
+
+    class Service:
+        def __init__(self):
+            self.session = {"index": 0, "output_dir": "out", "roi_database_path": "db"}
+            self.calls = []
+
+        def get_annotation_session(self, session_id):
+            return self.session
+
+        def render_annotation(self, session, *, original, previous=None, current_only=False):
+            self.calls.append((original, previous, current_only))
+            return {**rendered, "gallery": [image.copy()]}
+
+    service = Service()
+    baseline = _annotation_outputs(service, "session")
+    assert service.calls == [(False, None, True)]
+    service.calls.clear()
+    actual = _annotation_outputs(service, "session", rendered=rendered)
+    assert service.calls == [(False, rendered, True)]
+    assert actual[1:] == baseline[1:]
+    assert actual[0].keys() == baseline[0].keys()
+    assert actual[0]["selected_index"] == baseline[0]["selected_index"]
+    np.testing.assert_array_equal(actual[0]["value"][0], baseline[0]["value"][0])
+
+    service.calls.clear()
+    _annotation_outputs(service, "session", original=True, rendered=rendered)
+    _annotation_outputs(
+        service, "session", rendered={**rendered, "preview_errors": ["failed.png"]}
+    )
+    service.session["index"] = 1
+    _annotation_outputs(service, "session", rendered=rendered)
+    assert service.calls == [
+        (True, None, True), (False, None, True), (False, rendered, True)
+    ]
+
+
+def test_begin_annotation_shows_paths_without_loaded_count_message(monkeypatch) -> None:
+    monkeypatch.setattr(
+        webui_service.WebUIService,
+        "start_annotation",
+        lambda self, root: {"session_id": "session", "total": 800},
+    )
+    monkeypatch.setattr(
+        webui_service.WebUIService,
+        "get_annotation_session",
+        lambda self, session_id: {
+            "output_dir": "C:/output",
+            "roi_database_path": "C:/output/annotations.sqlite3",
+        },
+    )
+    monkeypatch.setattr(
+        webui_service.WebUIService,
+        "render_annotation",
+        lambda self, session, *, original, current_only=False: {
+            "gallery": [],
+            "gallery_indices": [],
+            "index": 0,
+            "total": 800,
+            "labeled_count": 0,
+            "label": None,
+            "filename": "frame-1.png",
+            "preview_errors": [],
+        },
+    )
+    callback = next(
+        item.fn for item in demo.fns.values() if item.fn.__name__ == "begin_annotation"
+    )
+
+    outputs = callback("data", False)
+
+    assert outputs[1] == ""
+    assert "已载入 800 张" not in outputs[4]
+    assert "**输出目录：** C:/output" in outputs[4]
+    assert "**标注库：** C:/output/annotations.sqlite3" in outputs[4]
 
 
 def test_annotation_page_has_no_manual_roi_controls() -> None:
@@ -985,6 +1083,20 @@ def test_annotation_gallery_provides_preview_without_separate_image_view() -> No
     assert gallery.get("object_fit") == "contain"
     assert gallery.get("height") == "75vh"
     assert gallery.get("columns") == 2
+    filename = next(
+        item
+        for item in components
+        if item["type"] == "markdown"
+        and item["props"].get("elem_id") == "annotation-filename"
+    )
+    assert filename["props"]["elem_classes"] == ["status-text"]
+    counter = next(
+        item
+        for item in components
+        if item["type"] == "markdown"
+        and item["props"].get("elem_id") == "annotation-counter"
+    )
+    assert components.index(filename) < components.index(counter)
     assert not [
         item
         for item in components
@@ -1010,7 +1122,8 @@ def test_annotation_gallery_provides_preview_without_separate_image_view() -> No
     index = next(
         item
         for item in components
-        if item["type"] == "number" and item.get("props", {}).get("placeholder") == "序号"
+        if item["type"] == "number"
+        and item.get("props", {}).get("placeholder") == "图片序号"
     )
     assert index["props"]["show_label"] is False
 
@@ -1027,7 +1140,7 @@ def test_annotation_image_actions_keep_original_view_checkbox_state() -> None:
         item["id"]
         for item in components.values()
         if item["type"] == "checkbox"
-        and item.get("props", {}).get("label") == "显示原图与热区框"
+        and item.get("props", {}).get("label") == "显示原图及热区框"
     )
     gallery = next(
         item["id"]
@@ -1061,17 +1174,21 @@ def test_next_annotation_navigates_to_the_immediately_following_image(monkeypatc
     monkeypatch.setattr(
         webui_service.WebUIService,
         "navigate",
-        lambda self, session_id, index: navigated_indices.append(index),
+        lambda self, session_id, index, *, current_only=False:
+            navigated_indices.append((index, current_only)),
     )
     monkeypatch.setattr(
         webui_service.WebUIService,
         "get_annotation_session",
-        lambda self, session_id: object(),
+        lambda self, session_id: {
+            "output_dir": "C:/output",
+            "roi_database_path": "C:/output/annotations.sqlite3",
+        },
     )
     monkeypatch.setattr(
         webui_service.WebUIService,
         "render_annotation",
-        lambda self, session, *, original: gallery_result,
+        lambda self, session, *, original, current_only=False: gallery_result,
     )
     callback = next(
         item.fn for item in demo.fns.values() if item.fn.__name__ == "next_annotation"
@@ -1079,7 +1196,35 @@ def test_next_annotation_navigates_to_the_immediately_following_image(monkeypatc
 
     callback("session", 8, False)
 
-    assert navigated_indices == [8]
+    assert navigated_indices == [(8, True)]
+
+
+def test_annotation_label_button_allows_relabeling(monkeypatch) -> None:
+    import webui.annotation_tab as annotation_tab
+
+    calls = []
+    monkeypatch.setattr(
+        webui_service.WebUIService,
+        "save_label",
+        lambda self, session, label, **kwargs: (
+            calls.append((session, label, kwargs)) or {"skipped": None}
+        ),
+    )
+    monkeypatch.setattr(
+        annotation_tab, "_annotation_outputs", lambda *args, **kwargs: ([], "", "", 1, [])
+    )
+    button_id = next(
+        item["id"] for item in demo.config["components"]
+        if item["props"].get("elem_id") == "btn-defocused"
+    )
+    dependency = next(
+        item for item in demo.config["dependencies"]
+        if (button_id, "click") in item["targets"]
+    )
+
+    demo.fns[dependency["id"]].fn("session", False)
+
+    assert calls == [("session", "defocused", {"advance": True, "overwrite": True})]
 
 
 def test_annotation_counter_has_room_for_status_text() -> None:

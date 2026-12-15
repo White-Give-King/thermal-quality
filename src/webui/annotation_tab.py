@@ -9,7 +9,7 @@ import gradio as gr
 from webui.data_root import DataRootPanel
 from webui_service import WebUIService
 
-_no_session_annotation = ([], "点击“载入 data 图片”开始标注。", 1, [])
+_no_session_annotation = ([], "", "请先载入图片。", 1, [])
 
 
 def _selected_gallery_index(
@@ -22,21 +22,32 @@ def _selected_gallery_index(
         else selected_position
     )
     if not 0 <= position < len(indices):
-        raise ValueError("thumbnail position is out of range; refresh the gallery")
+        raise ValueError("缩略图位置已失效，请刷新后重试。")
     return indices[position]
 
 
 def _annotation_outputs(
-    service: WebUIService, session_id: str, *, original: bool = False
+    service: WebUIService, session_id: str, *, original: bool = False,
+    rendered: dict[str, Any] | None = None,
 ) -> tuple[Any, ...]:
     session = service.get_annotation_session(session_id)
-    result = service.render_annotation(session, original=original)
+    if rendered is not None and not original and not rendered.get("preview_errors"):
+        result = service.render_annotation(
+            session, original=False, previous=rendered, current_only=True
+        )
+    else:
+        result = service.render_annotation(session, original=original, current_only=True)
     preview_errors = result.get("preview_errors", [])
     preview_warning = (
-        f' | 无法预览：{", ".join(preview_errors)}' if preview_errors else ""
+        f' | 缩略图预览失败：{", ".join(preview_errors)}'
+        if preview_errors
+        else ""
     )
     gallery_indices = result["gallery_indices"]
-    label_message = " | 已标注" if result["label"] else ""
+    current_label = {
+        "sharp": "清晰",
+        "defocused": "不清晰",
+    }.get(result["label"], result["label"] or "未标注")
     return (
         gr.update(
             value=result["gallery"],
@@ -47,10 +58,13 @@ def _annotation_outputs(
             ),
             preview=True,
         ),
+        result["filename"],
         (
-            f'{result["index"] + 1} / {result["total"]} | 已标注 {result["labeled_count"]} 张'
-            f' | 当前：{result["label"] or "未标注"} | {result["filename"]}'
-            f'{label_message}'
+            f'**第 {result["index"] + 1} / {result["total"]} 张**'
+            f' · 已标注 **{result["labeled_count"]} 张**'
+            f' · 当前标签：**{current_label}**  \n'
+            f'**输出目录：** {session["output_dir"]}'
+            f' · **标注库：** {session["roi_database_path"]}'
             f'{preview_warning}'
         ),
         result["index"] + 1,
@@ -62,13 +76,10 @@ def build_annotation_tab(
     service: WebUIService, data_root: DataRootPanel, blocks: gr.Blocks
 ) -> None:
     gr.Markdown(
-        "打开页面后会自动载入 `data/` 中的原始图片。"
-        "点击下方缩略图可放大预览，"
-        "点击「清晰 / 不清晰」保存标注并切换到下一张，"
-        "标注后可创建数据集版本并自动排队训练；"
-        "也可按 ← 清晰、→ 不清晰快速标注；"
-        "每张图片由程序自动识别黑边或温度色标；未识别时保留整图，"
-        "标签与热区裁剪图写入 `data/images/`。",
+        "图片会自动载入。点击缩略图查看大图，选择“清晰”或“不清晰”即可保存（可修改已有标签）并切换下一张；"
+        "也可按 ← / → 切换上一张或下一张，按 ↑ 标注清晰，按 ↓ 标注不清晰。"
+        "系统会尝试识别黑边和温度色标，未识别时按整图标注。"
+        "标注结果和热区裁剪图保存在 `data/images/`；完成后可创建数据集版本并排队训练。",
         elem_classes=["tab-hint"],
     )
     annotation_session = gr.State("")
@@ -84,6 +95,15 @@ def build_annotation_tab(
         object_fit="contain",
         allow_preview=True,
     )
+    annotation_filename = gr.Markdown(
+        elem_id="annotation-filename",
+        elem_classes=["status-text"],
+    )
+    annotation_counter = gr.Markdown(
+        "正在载入图片…",
+        elem_id="annotation-counter",
+        elem_classes=["status-text"],
+    )
     annotation_message = gr.Markdown(elem_classes=["status-text"])
     with gr.Row(equal_height=True, elem_classes=["nav-row"]):
         previous_button = gr.Button(
@@ -95,14 +115,15 @@ def build_annotation_tab(
             elem_id="btn-previous",
         )
         annotation_index = gr.Number(
-            label="跳转到图片序号",
+            label="图片序号",
             value=1,
             precision=0,
             show_label=False,
-            placeholder="序号",
+            placeholder="图片序号",
             container=False,
             scale=0,
             min_width=100,
+            elem_id="annotation-index",
         )
         next_button = gr.Button(
             "下一张 →",
@@ -110,6 +131,7 @@ def build_annotation_tab(
             scale=0,
             min_width=110,
             interactive=False,
+            elem_id="btn-next",
         )
         next_unlabeled_button = gr.Button(
             "下一张未标注 →",
@@ -137,25 +159,20 @@ def build_annotation_tab(
             elem_id="btn-defocused",
         )
         create_version_button = gr.Button(
-            "创建数据集版本并训练",
+            "创建版本并排队训练",
             variant="primary",
             size="lg",
             scale=0,
             min_width=260,
         )
         original_view = gr.Checkbox(
-            label="显示原图与热区框",
+            label="显示原图及热区框",
             value=False,
             scale=0,
             min_width=170,
             elem_classes=["plain-checkbox"],
         )
     with gr.Row():
-        annotation_counter = gr.Markdown(
-            "打开页面后自动载入。",
-            elem_id="annotation-counter",
-            elem_classes=["status-text"],
-        )
         create_version_message = gr.Markdown()
 
     def create_version(root: str) -> str:
@@ -164,10 +181,16 @@ def build_annotation_tab(
         except (OSError, ValueError, RuntimeError) as exc:
             raise gr.Error(f"创建数据集版本失败：{exc}") from exc
         job = status["training_job"]
+        job_status = {
+            "queued": "排队中",
+            "running": "训练中",
+            "completed": "已完成",
+            "failed": "失败",
+        }.get(job["status"], job["status"])
         return (
-            f'已创建 v{status["active_version"]:04d}，训练任务状态：'
-            f'{job["status"]}，任务 ID：`{job["job_id"]}`。'
-            "请到数据集版本页面查看训练结果。"
+            f'数据集版本 v{status["active_version"]:04d} 已创建；'
+            f'训练任务：{job_status}（ID：`{job["job_id"]}`）。'
+            "可在“数据集版本”页查看进度。"
         )
 
     create_version_button.click(
@@ -178,6 +201,7 @@ def build_annotation_tab(
     )
     annotation_view_outputs = [
         annotation_gallery,
+        annotation_filename,
         annotation_counter,
         annotation_index,
         gallery_indices_state,
@@ -199,17 +223,14 @@ def build_annotation_tab(
             result = service.start_annotation(root)
             return (
                 result["session_id"],
-                (
-                    f'已载入 {result["total"]} 张图片（按需读取），输出目录：{result["output_dir"]}'
-                    f'；标注数据库：{result["roi_database_path"]}'
-                ),
+                "",
                 *_annotation_outputs(service, result["session_id"], original=original),
                 *_annotation_buttons_update(True),
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return (
                 "",
-                f"启动失败：{exc}",
+                f"载入失败：{exc}",
                 *_no_session_annotation,
                 *_annotation_buttons_update(False),
             )
@@ -232,10 +253,12 @@ def build_annotation_tab(
         if not session_id:
             return _no_session_annotation
         try:
-            service.navigate(session_id, int(index) - 1)
-            return _annotation_outputs(service, session_id, original=original)
+            result = service.navigate(session_id, int(index) - 1, current_only=True)
+            return _annotation_outputs(
+                service, session_id, original=original, rendered=result
+            )
         except (OSError, ValueError, RuntimeError) as exc:
-            return ([], f"跳转失败：{exc}", index, [])
+            return ([], "", f"跳转失败：{exc}", index, [])
 
     previous_button.click(
         lambda session, index, original: navigate_annotation(
@@ -264,15 +287,17 @@ def build_annotation_tab(
         session_id: str, original: bool
     ) -> tuple[Any, ...]:
         if not session_id:
-            raise gr.Error("请先载入 data 图片。")
+            raise gr.Error("请先载入图片。")
         try:
             result = service.claim_next_annotation(session_id)
-            outputs = list(_annotation_outputs(service, session_id, original=original))
+            outputs = list(
+                _annotation_outputs(service, session_id, original=original, rendered=result)
+            )
             if not result["claimed"]:
-                outputs[1] = f"没有可领取的未标注图片。{outputs[1]}"
+                outputs[2] = f"当前没有可领取的未标注图片。{outputs[2]}"
             return tuple(outputs)
         except (OSError, ValueError, RuntimeError) as exc:
-            return ([], f"切换未标注图片失败：{exc}", 1, [])
+            return ([], "", f"切换失败：{exc}", 1, [])
 
     next_unlabeled_button.click(
         next_unlabeled_annotation,
@@ -288,7 +313,7 @@ def build_annotation_tab(
         event: gr.SelectData,
     ) -> tuple[Any, ...]:
         if not session_id:
-            raise gr.Error("请先载入 data 图片。")
+            raise gr.Error("请先载入图片。")
         try:
             absolute_index = _selected_gallery_index(indices, event.index)
         except ValueError as exc:
@@ -320,11 +345,13 @@ def build_annotation_tab(
         session_id: str, label: str, original: bool = False
     ) -> tuple[Any, ...]:
         if not session_id:
-            raise gr.Error("请先载入 data 图片。")
-        result = service.save_label(session_id, label, advance=True)
-        outputs = list(_annotation_outputs(service, session_id, original=original))
+            raise gr.Error("请先载入图片。")
+        result = service.save_label(session_id, label, advance=True, overwrite=True)
+        outputs = list(
+            _annotation_outputs(service, session_id, original=original, rendered=result)
+        )
         if result["skipped"]:
-            outputs[1] = f"该图片已标注，已跳过。{outputs[1]}"
+            outputs[2] = f"该图片已标注，已跳过。{outputs[2]}"
         return tuple(outputs)
 
     quick_sharp.click(

@@ -66,7 +66,7 @@ _CSS = """
 }
 .app-subtitle,
 .app-subtitle p {
-    margin: 0 0 12px 0;
+    margin: 0;
     font-size: 14px;
     opacity: 0.75;
 }
@@ -160,6 +160,24 @@ _CSS = """
 #annotation-counter p {
     overflow-wrap: anywhere;
 }
+#annotation-gallery [data-testid="status-tracker"],
+#annotation-filename [data-testid="status-tracker"],
+#annotation-counter [data-testid="status-tracker"],
+#annotation-index [data-testid="status-tracker"] {
+    background: transparent !important;
+}
+#annotation-filename [data-testid="status-tracker"] .progress-text,
+#annotation-counter [data-testid="status-tracker"] .progress-text,
+#annotation-index [data-testid="status-tracker"] .progress-text {
+    display: none;
+}
+#annotation-filename [data-testid="status-tracker"] > div:has(> svg),
+#annotation-counter [data-testid="status-tracker"] > div:has(> svg),
+#annotation-filename [data-testid="status-tracker"] svg,
+#annotation-counter [data-testid="status-tracker"] svg {
+    width: 18px !important;
+    height: 18px !important;
+}
 .nav-row {
     gap: 8px;
     align-items: center;
@@ -182,9 +200,10 @@ _HEAD_JS = """
     const targets = {
         'q': 'btn-sharp',
         'e': 'btn-defocused',
-        'ArrowLeft': 'btn-sharp',
-        'ArrowDown': 'btn-previous',
-        'ArrowRight': 'btn-defocused',
+        'ArrowLeft': 'btn-previous',
+        'ArrowUp': 'btn-sharp',
+        'ArrowDown': 'btn-defocused',
+        'ArrowRight': 'btn-next',
     };
     function clickIfReady(id) {
         const btn = document.getElementById(id);

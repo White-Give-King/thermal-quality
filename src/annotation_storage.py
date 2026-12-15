@@ -85,6 +85,40 @@ def load_image_annotations(database_path: str | Path) -> list[dict[str, str]]:
     ]
 
 
+def load_image_annotations_for_sources(
+    database_path: str | Path, source_paths: list[str]
+) -> list[dict[str, str]]:
+    """Load records matching the supplied source paths, ignoring Unicode case."""
+    def compare(left: str, right: str) -> int:
+        left, right = left.casefold(), right.casefold()
+        return (left > right) - (left < right)
+
+    target = Path(database_path)
+    try:
+        with closing(sqlite3.connect(target)) as connection, connection:
+            connection.create_collation("source_casefold", compare)
+            _create_annotation_table(connection)
+            connection.execute(
+                "CREATE TEMP TABLE requested_sources "
+                "(path TEXT COLLATE source_casefold PRIMARY KEY)"
+            )
+            connection.executemany(
+                "INSERT OR IGNORE INTO requested_sources (path) VALUES (?)",
+                ((path,) for path in source_paths),
+            )
+            rows = connection.execute(
+                "SELECT image_path, label, source_path FROM image_annotations "
+                "WHERE EXISTS (SELECT 1 FROM requested_sources "
+                "WHERE requested_sources.path = image_annotations.source_path)"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise OSError(f"could not read annotation database {target}: {exc}") from exc
+    return [
+        {"image_path": str(image_path), "label": str(label), "source_path": str(source_path)}
+        for image_path, label, source_path in rows
+    ]
+
+
 def write_png(path: str | Path, image: np.ndarray) -> None:
     """Write a PNG image, including on Windows paths containing non-ASCII characters."""
     target = Path(path)

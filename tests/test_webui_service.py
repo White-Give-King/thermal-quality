@@ -492,6 +492,321 @@ def test_web_annotation_workspace_navigate_and_label(monkeypatch, tmp_path) -> N
     assert restarted_first["roi"] == {"x": 0, "y": 0, "width": 64, "height": 64}
 
 
+def test_annotation_can_relabel_and_advance_to_the_next_labeled_image(
+    monkeypatch, tmp_path
+) -> None:
+    config = tmp_path / "default.yaml"
+    config.write_text("image:\n  max_dimension: 12000\n", encoding="utf-8")
+    monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    for index in range(2):
+        assert cv2.imwrite(
+            str(workspace / f"frame-{index}.png"),
+            np.full((32, 32, 3), 40 + index * 30, dtype=np.uint8),
+        )
+
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    service.save_label(session_id, "sharp")
+    service.save_label(session_id, "sharp", advance=False)
+    service.navigate(session_id, 0)
+
+    updated = service.save_label(session_id, "defocused", overwrite=True)
+    assert updated["saved"]["label"] == "defocused"
+    assert updated["index"] == 1
+    assert updated["label"] == "sharp"
+    assert [
+        row["label"] for row in load_image_annotations(workspace / "annotations.sqlite3")
+    ] == ["defocused", "sharp"]
+
+    last = service.save_label(session_id, "defocused", overwrite=True)
+    assert last["index"] == 1
+    assert last["label"] == "defocused"
+
+
+@pytest.mark.parametrize("current_only", [False, True])
+def test_reused_annotation_render_refreshes_labels_and_falls_back(
+    monkeypatch, tmp_path, current_only
+) -> None:
+    from annotation_storage import save_image_annotation
+
+    config = tmp_path / "default.yaml"
+    config.write_text("image:\n  max_dimension: 12000\n", encoding="utf-8")
+    monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    for index in range(2):
+        assert cv2.imwrite(
+            str(workspace / f"frame-{index}.png"),
+            np.full((32, 32, 3), 40 + index * 30, dtype=np.uint8),
+        )
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    service.save_label(session_id, "sharp", advance=False)
+    session = service.get_annotation_session(session_id)
+    previous = service.render_annotation(session, original=False, current_only=current_only)
+    database = workspace / "annotations.sqlite3"
+    row = load_image_annotations(database)[0]
+    save_image_annotation(database, {**row, "label": "defocused"})
+    calls = []
+    original_panel = service._panel_at
+
+    def panel(*args):
+        calls.append(args[1])
+        return original_panel(*args)
+
+    monkeypatch.setattr(service, "_panel_at", panel)
+    refreshed = service.render_annotation(
+        session, original=False, previous=previous, current_only=current_only
+    )
+    assert calls == []
+    assert refreshed["label"] == "defocused"
+    assert previous["label"] == "sharp"
+    np.testing.assert_array_equal(refreshed["gallery"][0], previous["gallery"][0])
+
+    service.render_annotation(
+        session, original=False, previous={**previous, "preview_errors": ["failed.png"]},
+        current_only=current_only,
+    )
+    assert calls
+    calls.clear()
+    service.render_annotation(
+        session, original=True, previous=previous, current_only=current_only
+    )
+    assert calls
+    calls.clear()
+    session["index"] = 1
+    assert service.render_annotation(
+        session, original=False, previous=previous, current_only=current_only
+    )["index"] == 1
+    assert calls
+
+
+def test_current_only_navigation_refreshes_label_and_keeps_local_count(
+    monkeypatch, tmp_path
+) -> None:
+    import sqlite3
+    from annotation_storage import save_image_annotation
+
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    monkeypatch.setattr(webui_service, "load_config", lambda _: {})
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    paths = [workspace / f"frame-{index}.png" for index in range(3)]
+    for index, path in enumerate(paths):
+        assert cv2.imwrite(str(path), np.full((32, 32, 3), 40 + index * 30, dtype=np.uint8))
+    database = workspace / "annotations.sqlite3"
+    row = {
+        "image_path": "images/legacy.png",
+        "source_path": str(paths[0]),
+        "label": "sharp",
+    }
+    save_image_annotation(database, row)
+    alias = str(workspace.parent / "CameraA" / ".." / "CameraA" / paths[0].name)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE image_annotations SET source_path = ? WHERE image_path = ?",
+            (alias, row["image_path"]),
+        )
+
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    session = service.get_annotation_session(session_id)
+    other_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    assert service.get_annotation_session(other_id)["index"] == 2
+    baseline = service.navigate(session_id, 0)
+    lookup = webui_service.load_image_annotations_for_sources
+    looked_up = []
+
+    def lookup_current(database_path, source_paths):
+        looked_up.append(source_paths)
+        return lookup(database_path, source_paths)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            service, "_annotation_labels",
+            lambda session: pytest.fail("navigation read all labels"),
+        )
+        patch.setattr(webui_service, "load_image_annotations_for_sources", lookup_current)
+        first = service.navigate(session_id, 0, current_only=True)
+        assert first["label"] == "sharp"
+        assert first["labeled_count"] == 1
+        assert first.keys() == baseline.keys()
+        for key in first.keys() - {"gallery", "preview"}:
+            assert type(first[key]) is type(baseline[key])
+            assert first[key] == baseline[key]
+        np.testing.assert_array_equal(first["preview"], baseline["preview"])
+        for actual, expected in zip(first["gallery"], baseline["gallery"], strict=True):
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+        retained = first["gallery"][0].copy()
+
+        save_image_annotation(database, {**row, "label": "defocused"})
+        refreshed = service.render_annotation(
+            session, original=False, previous=first, current_only=True
+        )
+        assert refreshed["label"] == "defocused"
+        assert first["label"] == "sharp"
+        np.testing.assert_array_equal(first["gallery"][0], retained)
+        assert refreshed["gallery"] is first["gallery"]
+
+        save_image_annotation(database, {
+            "image_path": "images/external.png",
+            "source_path": str(paths[1]),
+            "label": "sharp",
+        })
+        external = service.navigate(session_id, 1, current_only=True)
+        assert external["label"] == "sharp"
+        assert external["labeled_count"] == 1
+        claimed = service.navigate(session_id, 2, current_only=True)
+        assert claimed["label"] is None
+        assert claimed["claimed_by_other"] is True
+        assert all(len(sources) <= 2 for sources in looked_up)
+        assert len(looked_up) >= 5
+
+    service.navigate(session_id, 0, current_only=True)
+    service.save_label(session_id, "sharp", advance=False, overwrite=True)
+    assert service.render_annotation(session, original=False, current_only=True)["labeled_count"] == 1
+    service._release_annotation_claim(other_id, service.get_annotation_session(other_id))
+    service.navigate(session_id, 2, current_only=True)
+    service.save_label(session_id, "sharp", advance=False, overwrite=True)
+    assert service.render_annotation(session, original=False, current_only=True)["labeled_count"] == 2
+    reloaded = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    assert service.render_annotation(
+        service.get_annotation_session(reloaded), original=False, current_only=True
+    )["labeled_count"] == 3
+
+
+def test_current_only_navigation_reports_database_failure_before_image_failure(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    monkeypatch.setattr(webui_service, "load_config", lambda _: {})
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    assert cv2.imwrite(
+        str(workspace / "frame.png"), np.full((32, 32, 3), 40, dtype=np.uint8)
+    )
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    lookup = webui_service.load_image_annotations_for_sources
+    calls = []
+
+    def fail_second_read(database, paths):
+        calls.append("database")
+        if len(calls) == 2:
+            raise OSError("database failure")
+        return lookup(database, paths)
+
+    def fail_panel(session, index):
+        calls.append("image")
+        raise ValueError("image failure")
+
+    monkeypatch.setattr(webui_service, "load_image_annotations_for_sources", fail_second_read)
+    monkeypatch.setattr(service, "_panel_at", fail_panel)
+    with pytest.raises(OSError, match="database failure"):
+        service.navigate(session_id, 0, current_only=True)
+    assert calls == ["database", "database"]
+    assert service.get_annotation_session(session_id)["index"] == 0
+    monkeypatch.setattr(webui_service, "load_image_annotations_for_sources", lookup)
+    service.get_annotation_session(session_id)["roi_database_path"] = workspace
+    with pytest.raises(OSError, match="could not read annotation database"):
+        service.navigate(session_id, 0, current_only=True)
+
+
+def test_current_only_lookup_preserves_casefold_and_legacy_label_precedence(
+    monkeypatch, tmp_path
+) -> None:
+    import sqlite3
+    from annotation_storage import (
+        load_image_annotations_for_sources, save_image_annotation, write_png,
+    )
+
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    monkeypatch.setattr(webui_service, "load_config", lambda _: {})
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    source = workspace / "Straße.png"
+    write_png(source, np.full((32, 32, 3), 40, dtype=np.uint8))
+    database = workspace / "annotations.sqlite3"
+    save_image_annotation(database, {
+        "image_path": "images/first.png",
+        "source_path": str(source),
+        "label": "sharp",
+    })
+    save_image_annotation(database, {
+        "image_path": "images/legacy.png",
+        "source_path": str(source),
+        "label": "borderline",
+    }, allow_legacy=True)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE image_annotations SET source_path = ? WHERE image_path = ?",
+            (str(source).upper(), "images/legacy.png"),
+        )
+    matching = load_image_annotations_for_sources(
+        database, [str(source), str(source).upper(), *(f"other-{i}" for i in range(1000))]
+    )
+    assert [row["label"] for row in matching] == ["sharp", "borderline"]
+    assert load_image_annotations_for_sources(database, []) == []
+
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    session = service.get_annotation_session(session_id)
+    session["baseline_labels"][webui_service._source_key(source)] = "sharp"
+    fast = service.navigate(session_id, 0, current_only=True)
+    normal = service.navigate(session_id, 0)
+    assert fast["label"] is normal["label"] is None
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE image_annotations SET label = 'defocused'")
+    fast = service.navigate(session_id, 0, current_only=True)
+    normal = service.navigate(session_id, 0)
+    assert fast["label"] == normal["label"] == "defocused"
+    assert fast["labeled_count"] == 0
+    assert normal["labeled_count"] == 1
+
+
+def test_current_only_uses_resolved_alias_when_raw_paths_casefold_equal(
+    monkeypatch, tmp_path
+) -> None:
+    import sqlite3
+    from annotation_storage import save_image_annotation
+
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    monkeypatch.setattr(webui_service, "load_config", lambda _: {})
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    paths = [workspace / "first.png", workspace / "second.png"]
+    for path in paths:
+        assert cv2.imwrite(str(path), np.full((32, 32, 3), 40, dtype=np.uint8))
+    database = workspace / "annotations.sqlite3"
+    save_image_annotation(database, {
+        "image_path": "images/legacy.png",
+        "source_path": str(paths[0]),
+        "label": "sharp",
+    })
+    alias = str(paths[0]).upper()
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE image_annotations SET source_path = ?", (alias,))
+
+    source_key = webui_service._source_key
+
+    def resolve_alias(path):
+        return source_key(paths[1] if str(path) == alias else path)
+
+    monkeypatch.setattr(webui_service, "_source_key", resolve_alias)
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    for index, expected in ((0, None), (1, "sharp")):
+        fast = service.navigate(session_id, index, current_only=True)
+        normal = service.navigate(session_id, index)
+        assert fast["label"] == normal["label"] == expected
+
+
 def test_annotation_queue_assigns_distinct_images_across_web_sessions(
     monkeypatch, tmp_path
 ) -> None:

@@ -26,6 +26,7 @@ from annotation_storage import (
     LABELS,
     ROI_DATABASE_FILENAME,
     load_image_annotations,
+    load_image_annotations_for_sources,
     save_panel_label,
 )
 from classifier import (
@@ -718,14 +719,36 @@ class WebUIService:
 
     def _annotation_labels(self, session: dict[str, Any]) -> dict[str, str]:
         labels = dict(session.get("baseline_labels", {}))
-        labels.update({
-            _source_key(Path(row["source_path"])): row["label"]
-            for row in load_image_annotations(session["roi_database_path"])
-            if row["source_path"]
-        })
+        aliases: dict[str, list[str]] = {}
+        source_keys: dict[str, str] = {}
+        for row in load_image_annotations(session["roi_database_path"]):
+            if row["source_path"]:
+                key = _source_key(Path(row["source_path"]))
+                labels[key] = row["label"]
+                aliases.setdefault(key, []).append(row["source_path"])
+                source_keys[row["source_path"]] = key
         labels = {source: label for source, label in labels.items() if label in LABELS}
         session["labels"] = labels
+        session["annotation_aliases"] = aliases
+        session["annotation_source_keys"] = source_keys
         return labels
+
+    def _current_annotation_label(
+        self, session: dict[str, Any], index: int
+    ) -> tuple[str, str | None]:
+        source = session["paths"][index]
+        key = _source_key(source)
+        paths = list(dict.fromkeys(
+            [key, *session["annotation_aliases"].get(key, [])]
+        ))
+        rows = load_image_annotations_for_sources(session["roi_database_path"], paths)
+        label = session["baseline_labels"].get(key)
+        for row in rows:
+            path = row["source_path"]
+            mapped_key = session["annotation_source_keys"].get(path, path.casefold())
+            if mapped_key == key:
+                label = row["label"]
+        return key, label if label in LABELS else None
 
     def _annotation_claim_key(
         self, session: dict[str, Any], index: int
@@ -758,11 +781,14 @@ class WebUIService:
         session_id: str,
         session: dict[str, Any],
         index: int,
+        labels: Mapping[str, str] | None = None,
     ) -> bool:
-        labels = session["labels"]
+        active_labels: Mapping[str, str] = (
+            labels if labels is not None else session["labels"]
+        )
         claim_key = self._annotation_claim_key(session, index)
         owner = self._active_annotation_claim(claim_key)
-        if _source_key(session["paths"][index]) in labels or (
+        if _source_key(session["paths"][index]) in active_labels or (
             owner is not None and owner != session_id
         ):
             return False
@@ -849,19 +875,40 @@ class WebUIService:
             session["panels"].pop(next(iter(session["panels"])))
         return panel, box
 
-    def render_annotation(self, session: dict[str, Any], *, original: bool) -> dict[str, Any]:
+    def render_annotation(
+        self, session: dict[str, Any], *, original: bool,
+        previous: dict[str, Any] | None = None,
+        current_only: bool = False,
+    ) -> dict[str, Any]:
         current = session["index"]
         source = session["paths"][current]
+        labels: dict[str, str] = {}
+        label = None
         with self._annotation_lock:
-            labels = self._annotation_labels(session)
+            if current_only:
+                _, label = self._current_annotation_label(session, current)
+            else:
+                labels = self._annotation_labels(session)
             claim_key = self._annotation_claim_key(session, current)
             claim_owner = self._active_annotation_claim(claim_key)
-            if claim_owner == session.get("session_id"):
+            if claim_owner is not None and claim_owner == session.get("session_id"):
                 self._annotation_claims[claim_key] = (
                     claim_owner,
                     time.monotonic() + ANNOTATION_CLAIM_TTL_SECONDS,
                 )
             claimed_by_other = claim_owner is not None and claim_owner != session["session_id"]
+        if (
+            previous is not None
+            and not original
+            and previous["index"] == current
+            and not previous.get("preview_errors")
+        ):
+            return {
+                **previous,
+                "label": label if current_only else labels.get(_source_key(source)),
+                "claimed_by_other": claimed_by_other,
+                "labeled_count": len(session["ui_labels"]) if current_only else len(labels),
+            }
         panel, box = self._panel_at(session, current)
         image = self._image_at(session, current)
         displayed = (
@@ -913,9 +960,9 @@ class WebUIService:
             "index": current,
             "total": len(session["paths"]),
             "filename": source.name,
-            "label": labels.get(_source_key(source)),
+            "label": label if current_only else labels.get(_source_key(source)),
             "claimed_by_other": claimed_by_other,
-            "labeled_count": len(labels),
+            "labeled_count": len(session["ui_labels"]) if current_only else len(labels),
             "preview": cv2.cvtColor(displayed, cv2.COLOR_BGR2RGB),
             "gallery": gallery,
             "gallery_indices": gallery_indices,
@@ -1039,6 +1086,7 @@ class WebUIService:
                 )
                 if next_unlabeled is not None:
                     session["index"] = next_unlabeled
+            session["ui_labels"] = dict(session["labels"])
         return {
             "session_id": session_id,
             "total": len(source_paths),
@@ -1049,7 +1097,9 @@ class WebUIService:
             "roi_database_path": str(roi_database_path),
         }
 
-    def navigate(self, session_id: str, index: int) -> dict[str, Any]:
+    def navigate(
+        self, session_id: str, index: int, *, current_only: bool = False
+    ) -> dict[str, Any]:
         session = self.get_annotation_session(session_id)
         try:
             index = int(index)
@@ -1060,8 +1110,15 @@ class WebUIService:
         with self._annotation_lock:
             self._release_annotation_claim(session_id, session)
             session["index"] = index
-            self._annotation_labels(session)
-            self._claim_annotation_index(session_id, session, index)
+            if current_only:
+                key, label = self._current_annotation_label(session, index)
+                labels = {key: label} if label is not None else {}
+                self._claim_annotation_index(session_id, session, index, labels)
+            else:
+                self._annotation_labels(session)
+                self._claim_annotation_index(session_id, session, index)
+        if current_only:
+            return self.render_annotation(session, original=False, current_only=True)
         return self.render_annotation(session, original=False)
 
     def claim_next_annotation(self, session_id: str) -> dict[str, Any]:
@@ -1079,12 +1136,17 @@ class WebUIService:
             **self.render_annotation(session, original=False),
         }
 
-    def save_label(self, session_id: str, label: str, advance: bool = True) -> dict[str, Any]:
+    def save_label(
+        self, session_id: str, label: str, advance: bool = True, *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
         session = self.get_annotation_session(session_id)
         if label not in LABELS:
             raise ValueError(f"label must be one of {LABELS}")
         if not isinstance(advance, bool):
             raise ValueError("advance must be a boolean")
+        if not isinstance(overwrite, bool):
+            raise ValueError("overwrite must be a boolean")
         with self._annotation_lock:
             index = session["index"]
             source = session["paths"][index]
@@ -1093,7 +1155,7 @@ class WebUIService:
             claim_key = self._annotation_claim_key(session, index)
             claim_owner = self._active_annotation_claim(claim_key)
 
-            if source_key in labels:
+            if source_key in labels and not overwrite:
                 self._release_annotation_claim(session_id, session)
                 next_index = self._claim_next_annotation(
                     session_id, session, index + 1
@@ -1107,10 +1169,12 @@ class WebUIService:
                     raise ValueError(
                         "该图片已由其他网页领取，请标注其他未分配图片"
                     )
-                if claim_owner is None and not self._claim_annotation_index(
-                    session_id, session, index
+                if (
+                    source_key not in labels
+                    and claim_owner is None
+                    and not self._claim_annotation_index(session_id, session, index)
                 ):
-                        raise ValueError("该图片已标注或已分配给其他网页")
+                    raise ValueError("该图片已标注或已分配给其他网页")
                 panel, _ = self._panel_at(session, index)
                 saved = save_panel_label(
                     session["output_dir"],
@@ -1120,14 +1184,19 @@ class WebUIService:
                     panel,
                 )
                 session["labels"][source_key] = label
+                session["ui_labels"][source_key] = label
                 self._release_annotation_claim(session_id, session)
                 skipped = None
                 if advance:
-                    next_index = self._claim_next_annotation(
-                        session_id, session, index + 1
-                    )
-                    if next_index is not None:
-                        session["index"] = next_index
+                    if overwrite:
+                        session["index"] = min(index + 1, len(session["paths"]) - 1)
+                        self._claim_annotation_index(session_id, session, session["index"])
+                    else:
+                        next_index = self._claim_next_annotation(
+                            session_id, session, index + 1
+                        )
+                        if next_index is not None:
+                            session["index"] = next_index
 
         return {
             "saved": saved,
