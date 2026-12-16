@@ -129,14 +129,16 @@ def main() -> int:
     try:
         splits = split_dataset(frame, seed=args.seed)
     except ValueError as exc:
-        raise SystemExit(
-            f"cannot create train/validation/test splits: {exc}. "
-            "Add enough labeled examples for both focus-quality classes."
-        ) from exc
+        raise SystemExit(f"cannot create train/validation/test splits: {exc}") from exc
     args.output.mkdir(parents=True, exist_ok=True)
     for name, split in (("train", splits.train), ("validation", splits.validation), ("test", splits.test)):
         _write_annotation_database(args.output / f"{name}_split.sqlite3", split)
-        LOGGER.info("%s rows=%d labels=%s", name, len(split), split.label.value_counts().to_dict())
+        LOGGER.info(
+            "%s rows=%d labels=%s",
+            name,
+            len(split),
+            split.label.value_counts().to_dict(),
+        )
 
     train_dataset = ThermalPanelDataset(splits.train, args.input_size)
     validation_dataset = ThermalPanelDataset(splits.validation, args.input_size)

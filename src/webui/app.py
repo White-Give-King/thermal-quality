@@ -101,13 +101,16 @@ _CSS = """
 }
 #annotation-gallery .thumbnails {
     height: 104px !important;
+    box-sizing: border-box;
+    justify-content: flex-start !important;
+    padding-inline: calc(50% - clamp(36px, (100vw - 32px) / 16, 84px) / 2);
 }
 #annotation-gallery .preview .media-button {
     height: calc(100% - 104px) !important;
 }
 #annotation-gallery .thumbnail-small {
-    width: 84px !important;
-    height: 84px !important;
+    width: clamp(36px, calc((100vw - 32px) / 16), 84px) !important;
+    height: clamp(36px, calc((100vw - 32px) / 16), 84px) !important;
     transform: none !important;
 }
 #prediction-gallery .grid-wrap {
@@ -157,6 +160,25 @@ _CSS = """
     opacity: 0.85;
     align-self: center;
 }
+.annotation-status-row {
+    align-items: flex-start;
+    flex-wrap: nowrap;
+}
+.annotation-status-row .status-text {
+    align-self: flex-start;
+}
+#annotation-filename {
+    flex: 1 1 0% !important;
+    min-width: 0 !important;
+    width: auto !important;
+}
+#annotation-counter {
+    flex: 0 1 max-content !important;
+    min-width: 0 !important;
+    max-width: 50%;
+    width: auto !important;
+}
+#annotation-filename p,
 #annotation-counter p {
     overflow-wrap: anywhere;
 }
@@ -174,6 +196,9 @@ _CSS = """
 #annotation-index [data-testid="status-tracker"] {
     background: transparent !important;
 }
+#annotation-gallery > [data-testid="status-tracker"]:not(.hide) ~ [aria-label="Empty value"] .icon {
+    visibility: hidden;
+}
 #annotation-filename [data-testid="status-tracker"] .progress-text,
 #annotation-counter [data-testid="status-tracker"] .progress-text,
 #annotation-index [data-testid="status-tracker"] .progress-text {
@@ -190,15 +215,6 @@ _CSS = """
     gap: 8px;
     align-items: center;
     flex-wrap: wrap;
-}
-.plain-checkbox {
-    align-self: center;
-}
-.plain-checkbox label {
-    background: transparent !important;
-    border: none !important;
-    box-shadow: none !important;
-    padding: 0 !important;
 }
 """
 
@@ -220,6 +236,55 @@ _HEAD_JS = """
             || btn.getAttribute('aria-disabled') === 'true';
         if (!disabled) btn.click();
     }
+    let pendingThumbnailScroll;
+    window.finishAnnotationThumbnailNavigation = function () {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+            const pending = pendingThumbnailScroll;
+            if (!pending) return;
+            pendingThumbnailScroll = null;
+            clearTimeout(pending.timeout);
+            pending.strip.scrollTo = pending.scrollTo;
+            const selected = pending.strip.querySelector('.thumbnail-small.selected');
+            if (!pending.strip.isConnected || !selected) return;
+            const stripRect = pending.strip.getBoundingClientRect();
+            const selectedRect = selected.getBoundingClientRect();
+            pending.strip.scrollTo({
+                left: pending.strip.scrollLeft + selectedRect.left + selectedRect.width / 2
+                    - stripRect.left - stripRect.width / 2,
+                behavior: 'smooth',
+            });
+        }));
+    };
+    document.addEventListener('click', function (e) {
+        if (!(e.target instanceof Element)) return;
+        const thumbnail = e.target.closest('#annotation-gallery .thumbnails .thumbnail-small');
+        if (!thumbnail || thumbnail.classList.contains('selected') || pendingThumbnailScroll) return;
+        const strip = thumbnail.parentElement;
+        const scrollTo = strip.scrollTo;
+        // Gradio scrolls once on click and again when the server replaces the gallery.
+        strip.scrollTo = function (...args) {
+            if (args[0] && args[0].behavior === 'smooth') return;
+            return scrollTo.apply(this, args);
+        };
+        pendingThumbnailScroll = {
+            strip,
+            scrollTo,
+            timeout: setTimeout(window.finishAnnotationThumbnailNavigation, 10000),
+        };
+    }, true);
+    let resizeTimer;
+    window.addEventListener('resize', function () {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+            const strip = document.querySelector('#annotation-gallery .thumbnails');
+            const selected = strip && strip.querySelector('.thumbnail-small.selected');
+            if (!selected) return;
+            const stripRect = strip.getBoundingClientRect();
+            const selectedRect = selected.getBoundingClientRect();
+            strip.scrollLeft += selectedRect.left + selectedRect.width / 2
+                - stripRect.left - stripRect.width / 2;
+        }, 150);
+    });
     document.addEventListener('keydown', function (e) {
         const tag = (e.target || {}).tagName || '';
         const editable = tag === 'INPUT' || tag === 'TEXTAREA'
@@ -228,9 +293,16 @@ _HEAD_JS = """
         const id = targets[e.key] || targets[e.key.toLowerCase()];
         if (id) {
             e.preventDefault();
+            if (
+                (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+                && e.target instanceof Element
+                && e.target.closest('#annotation-gallery')
+            ) {
+                e.stopPropagation();
+            }
             clickIfReady(id);
         }
-    });
+    }, true);
 })();
 </script>
 """

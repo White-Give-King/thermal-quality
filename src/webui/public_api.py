@@ -31,8 +31,8 @@ class VersionTraining(TypedDict):
 
 
 class DatasetVersionStatus(TypedDict):
-    active_version: int
-    latest_version: int
+    active_version: int | None
+    latest_version: int | None
     versions: list[DatasetVersionRecord]
     training_job: NotRequired[TrainingJob]
 
@@ -280,7 +280,8 @@ def register_public_apis(
             "dataset_root：服务端已存在的数据集根目录绝对路径；WebUI 默认使用项目的 data 目录。",
         ),
         output_description=(
-            "active_version：当前生效版本号；latest_version：已创建的最大版本号；versions："
+            "active_version：当前生效版本号；latest_version：已创建的最大版本号；"
+            "尚无版本时两者均为 null。versions："
             "版本记录数组。每项字段：version：版本号；parent：父版本号（初始版本为 null）；"
             "created_at：创建时间（ISO 8601）；sample_count：该版本样本数；"
             "source_hashes：导入源图片的 SHA-256 列表；training：该版本最近训练任务，"
@@ -357,7 +358,8 @@ def register_public_apis(
         _register_api(
             start_training,
             "start_training",
-            "使用当前生效的数据集版本启动后台训练；同一服务已有训练任务或队列非空时会失败。",
+            "使用当前生效的数据集版本启动后台训练；首次训练会从已有标注创建基础版本。"
+            "同一服务已有训练任务或队列非空时会失败。",
             input_descriptions=(
                 "dataset_root：服务端已存在的数据集根目录；训练使用其当前生效版本。",
                 "epochs：训练轮数，正整数，默认 30。",
@@ -443,7 +445,8 @@ def register_public_apis(
             ),
             output_description=(
                 "saved：成功写入的标注记录；非 null 时含 image_path（裁剪图相对路径）、"
-                "label（保存的类别）和 source_path（原图路径）；已标注图片跳过时为 null。"
+                "label（保存的类别）和 source_path（原图路径）；"
+                "已标注图片跳过时为 null。"
                 "skipped：已标注图片被跳过时为 true，正常保存时为 null。"
                 "current：当前图片状态对象，字段定义与 /annotation_status 相同。"
             ),

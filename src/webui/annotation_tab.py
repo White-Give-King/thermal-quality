@@ -62,9 +62,7 @@ def _annotation_outputs(
         (
             f'**第 {result["index"] + 1} / {result["total"]} 张**'
             f' · 已标注 **{result["labeled_count"]} 张**'
-            f' · 当前标签：**{current_label}**  \n'
-            f'**输出目录：** {session["output_dir"]}'
-            f' · **标注库：** {session["roi_database_path"]}'
+            f' · 当前标签：**{current_label}**'
             f'{preview_warning}'
         ),
         result["index"] + 1,
@@ -79,11 +77,13 @@ def build_annotation_tab(
         "图片会自动载入。点击缩略图查看大图，选择“清晰”或“不清晰”即可保存（可修改已有标签）并切换下一张；"
         "也可按 ← / → 切换上一张或下一张，按 ↑ 标注清晰，按 ↓ 标注不清晰。"
         "系统会尝试识别黑边和温度色标，未识别时按整图标注。"
+        "开启原图可查看原图及热区框。"
         "标注结果和热区裁剪图保存在 `data/images/`。",
         elem_classes=["tab-hint"],
     )
     annotation_session = gr.State("")
     gallery_indices_state = gr.State([])
+    original_view = gr.State(False)
     annotation_gallery = gr.Gallery(
         label="图片预览",
         show_label=False,
@@ -95,15 +95,18 @@ def build_annotation_tab(
         object_fit="contain",
         allow_preview=True,
     )
-    annotation_filename = gr.Markdown(
-        elem_id="annotation-filename",
-        elem_classes=["status-text"],
-    )
-    annotation_counter = gr.Markdown(
-        "正在载入图片…",
-        elem_id="annotation-counter",
-        elem_classes=["status-text"],
-    )
+    with gr.Row(elem_classes=["annotation-status-row"]):
+        annotation_filename = gr.Markdown(
+            elem_id="annotation-filename",
+            elem_classes=["status-text"],
+            min_width=0,
+        )
+        annotation_counter = gr.Markdown(
+            "正在载入图片…",
+            elem_id="annotation-counter",
+            elem_classes=["status-text"],
+            min_width=0,
+        )
     annotation_message = gr.Markdown(elem_classes=["status-text"])
     with gr.Row(equal_height=True, elem_classes=["nav-row"]):
         previous_button = gr.Button(
@@ -122,7 +125,7 @@ def build_annotation_tab(
             placeholder="图片序号",
             container=False,
             scale=0,
-            min_width=100,
+            min_width=80,
             elem_id="annotation-index",
         )
         next_button = gr.Button(
@@ -158,12 +161,11 @@ def build_annotation_tab(
             interactive=False,
             elem_id="btn-defocused",
         )
-        original_view = gr.Checkbox(
-            label="显示原图及热区框",
-            value=False,
+        original_view_button = gr.Button(
+            "原图：关",
+            size="lg",
             scale=0,
-            min_width=170,
-            elem_classes=["plain-checkbox"],
+            min_width=110,
         )
     annotation_view_outputs = [
         annotation_gallery,
@@ -214,14 +216,17 @@ def build_annotation_tab(
     )
 
     def navigate_annotation(
-        session_id: str, index: float, original: bool = False
+        session_id: str, index: float, original: bool = False,
     ) -> tuple[Any, ...]:
         if not session_id:
             return _no_session_annotation
         try:
             result = service.navigate(session_id, int(index) - 1, current_only=True)
             return _annotation_outputs(
-                service, session_id, original=original, rendered=result
+                service,
+                session_id,
+                original=original,
+                rendered=result,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             return ([], "", f"跳转失败：{exc}", index, [])
@@ -230,36 +235,45 @@ def build_annotation_tab(
         lambda session, index, original: navigate_annotation(
             session, max(1, index - 1), original
         ),
-        inputs=[annotation_session, annotation_index, original_view],
+        inputs=[
+            annotation_session,
+            annotation_index,
+            original_view,
+        ],
         outputs=annotation_view_outputs,
         api_name=False,
         show_progress="hidden",
     )
 
-    def next_annotation(
-        session_id: str, index: float, original: bool
-    ) -> tuple[Any, ...]:
+    def next_annotation(session_id: str, index: float, original: bool) -> tuple[Any, ...]:
         if not session_id:
             return _no_session_annotation
         return navigate_annotation(session_id, index + 1, original)
 
     next_button.click(
         next_annotation,
-        inputs=[annotation_session, annotation_index, original_view],
+        inputs=[
+            annotation_session,
+            annotation_index,
+            original_view,
+        ],
         outputs=annotation_view_outputs,
         api_name=False,
         show_progress="hidden",
     )
 
-    def next_unlabeled_annotation(
-        session_id: str, original: bool
-    ) -> tuple[Any, ...]:
+    def next_unlabeled_annotation(session_id: str, original: bool) -> tuple[Any, ...]:
         if not session_id:
             raise gr.Error("请先载入图片。")
         try:
             result = service.claim_next_annotation(session_id)
             outputs = list(
-                _annotation_outputs(service, session_id, original=original, rendered=result)
+                _annotation_outputs(
+                    service,
+                    session_id,
+                    original=original,
+                    rendered=result,
+                )
             )
             if not result["claimed"]:
                 outputs[2] = f"当前没有可领取的未标注图片。{outputs[2]}"
@@ -291,24 +305,58 @@ def build_annotation_tab(
 
     annotation_gallery.select(
         _select_neighbour,
-        inputs=[annotation_session, gallery_indices_state, original_view],
+        inputs=[
+            annotation_session,
+            gallery_indices_state,
+            original_view,
+        ],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
+    ).then(
+        lambda: None,
+        inputs=None,
+        outputs=None,
+        js="() => window.finishAnnotationThumbnailNavigation()",
+        api_name=False,
+        queue=False,
         show_progress="hidden",
     )
     annotation_index.submit(
         navigate_annotation,
-        inputs=[annotation_session, annotation_index, original_view],
+        inputs=[
+            annotation_session,
+            annotation_index,
+            original_view,
+        ],
         outputs=annotation_view_outputs,
         api_name=False,
         show_progress="hidden",
     )
-    original_view.change(
-        lambda session, original: _annotation_outputs(service, session, original=original)
-        if session
-        else _no_session_annotation,
+    def toggle_original_view(session_id: str, original: bool) -> tuple[Any, ...]:
+        original = not original
+        view = (
+            _annotation_outputs(
+                service,
+                session_id,
+                original=original,
+            )
+            if session_id
+            else _no_session_annotation
+        )
+        return (
+            original,
+            gr.update(
+                value="原图：开" if original else "原图：关",
+                variant="primary" if original else "secondary",
+            ),
+            *view,
+        )
+
+    original_view_button.click(
+        toggle_original_view,
         inputs=[annotation_session, original_view],
-        outputs=annotation_view_outputs,
+        outputs=[original_view, original_view_button, *annotation_view_outputs],
         api_name=False,
         show_progress="hidden",
     )
@@ -318,16 +366,31 @@ def build_annotation_tab(
     ) -> tuple[Any, ...]:
         if not session_id:
             raise gr.Error("请先载入图片。")
-        result = service.save_label(session_id, label, advance=True, overwrite=True)
+        try:
+            result = service.save_label(
+                session_id,
+                label,
+                advance=True,
+                overwrite=True,
+            )
+        except ValueError as exc:
+            raise gr.Error(str(exc)) from exc
         outputs = list(
-            _annotation_outputs(service, session_id, original=original, rendered=result)
+            _annotation_outputs(
+                service,
+                session_id,
+                original=original,
+                rendered=result,
+            )
         )
         if result["skipped"]:
             outputs[2] = f"该图片已标注，已跳过。{outputs[2]}"
         return tuple(outputs)
 
     quick_sharp.click(
-        lambda session, original: label_image(session, "sharp", original),
+        lambda session, original: label_image(
+            session, "sharp", original
+        ),
         inputs=[annotation_session, original_view],
         outputs=annotation_view_outputs,
         api_name=False,

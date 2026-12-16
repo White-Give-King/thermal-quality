@@ -52,7 +52,8 @@ from visualization import render_annotated_image
 ROOT = Path(__file__).resolve().parents[1]
 LOGGER = logging.getLogger("thermal_focus_quality.webui")
 MAX_UPLOAD_BYTES = 40 * 1024 * 1024
-PANEL_CACHE_SIZE = 9
+ANNOTATION_GALLERY_WINDOW = 16
+PANEL_CACHE_SIZE = ANNOTATION_GALLERY_WINDOW
 THUMB_MAX_WIDTH = 720
 THUMB_MAX_HEIGHT = 960
 MAX_ANNOTATION_SESSIONS = 64
@@ -80,6 +81,11 @@ class TrainingJobs:
         self._job: dict[str, Any] | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
         self._pending: deque[dict[str, Any]] = deque()
+
+    def require_available(self) -> None:
+        with self._lock:
+            if self._job is not None or self._pending:
+                raise RuntimeError("a training job is already running")
 
     def start(self, options: dict[str, Any], *, enqueue: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -268,6 +274,37 @@ def _validate_training_options(payload: dict[str, Any]) -> dict[str, Any]:
         if dataset_root_value
         else _validate_workspace_name(payload.get("workspace_name", ""))
     )
+    pretrained = payload.get("pretrained", True)
+    if not isinstance(pretrained, bool):
+        raise ValueError("pretrained must be a boolean")
+    try:
+        options: dict[str, Any] = {
+            "workspace_name": workspace_name or None,
+            "resume": str(payload.get("resume", "")).strip(),
+            "epochs": int(payload.get("epochs", 30)),
+            "architecture": str(payload.get("architecture", "mobilenet_v3_large")),
+            "batch_size": int(payload.get("batch_size", 16)),
+            "input_size": int(payload.get("input_size", 224)),
+            "learning_rate": float(payload.get("learning_rate", 1e-4)),
+            "seed": int(payload.get("seed", 42)),
+            "device": str(payload.get("device", "auto")),
+            "pretrained": pretrained,
+        }
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid training parameter: {exc}") from exc
+    if min(options["epochs"], options["batch_size"], options["input_size"]) <= 0:
+        raise ValueError("epochs, batch size, and input size must be positive")
+    if options["architecture"] not in ARCHITECTURES:
+        raise ValueError(f"architecture must be one of {ARCHITECTURES}")
+    if not math.isfinite(options["learning_rate"]) or options["learning_rate"] <= 0:
+        raise ValueError("learning rate must be finite and positive")
+    if options["device"] not in {"auto", "cpu", "cuda"}:
+        raise ValueError("device must be auto, cpu, or cuda")
+    if options["resume"]:
+        resume = Path(options["resume"]).expanduser()
+        if not resume.is_file():
+            raise ValueError(f"resume checkpoint does not exist: {resume}")
+        options["resume"] = str(resume.resolve())
     if dataset_root_value:
         data_root = Path(dataset_root_value).expanduser().resolve()
         if not data_root.is_dir():
@@ -302,40 +339,11 @@ def _validate_training_options(payload: dict[str, Any]) -> dict[str, Any]:
         and not str(payload.get("output", "")).strip()
     ):
         raise ValueError("output directory is required")
-    pretrained = payload.get("pretrained", True)
-    if not isinstance(pretrained, bool):
-        raise ValueError("pretrained must be a boolean")
-    try:
-        options: dict[str, Any] = {
-            "database": str(database.resolve()),
-            "image_root": str(image_root.resolve()),
-            "output": str(output.resolve()),
-            "workspace_name": workspace_name or None,
-            "resume": str(payload.get("resume", "")).strip(),
-            "epochs": int(payload.get("epochs", 30)),
-            "architecture": str(payload.get("architecture", "mobilenet_v3_large")),
-            "batch_size": int(payload.get("batch_size", 16)),
-            "input_size": int(payload.get("input_size", 224)),
-            "learning_rate": float(payload.get("learning_rate", 1e-4)),
-            "seed": int(payload.get("seed", 42)),
-            "device": str(payload.get("device", "auto")),
-            "pretrained": pretrained,
-        }
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid training parameter: {exc}") from exc
-    if min(options["epochs"], options["batch_size"], options["input_size"]) <= 0:
-        raise ValueError("epochs, batch size, and input size must be positive")
-    if options["architecture"] not in ARCHITECTURES:
-        raise ValueError(f"architecture must be one of {ARCHITECTURES}")
-    if not math.isfinite(options["learning_rate"]) or options["learning_rate"] <= 0:
-        raise ValueError("learning rate must be finite and positive")
-    if options["device"] not in {"auto", "cpu", "cuda"}:
-        raise ValueError("device must be auto, cpu, or cuda")
-    if options["resume"]:
-        resume = Path(options["resume"]).expanduser()
-        if not resume.is_file():
-            raise ValueError(f"resume checkpoint does not exist: {resume}")
-        options["resume"] = str(resume.resolve())
+    options.update(
+        database=str(database.resolve()),
+        image_root=str(image_root.resolve()),
+        output=str(output.resolve()),
+    )
     return options
 
 
@@ -573,7 +581,11 @@ class WebUIService:
 
     def dataset_version_status(self, dataset_root: str | Path) -> dict[str, Any]:
         with self._dataset_version_lock:
-            status = self._dataset_version_store(dataset_root).status()
+            store = self._dataset_version_store(dataset_root)
+            if not store.initialized():
+                store.check_uninitialized()
+                return {"active_version": None, "latest_version": None, "versions": []}
+            status = store.status()
             root = Path(dataset_root).expanduser().resolve()
             for record in status["versions"]:
                 record["training"] = self.jobs.latest_for_output(
@@ -586,7 +598,7 @@ class WebUIService:
     ) -> None:
         with self._dataset_version_lock:
             store = self._dataset_version_store(dataset_root)
-            status = store.status()
+            status = self.dataset_version_status(dataset_root)
             usable = [
                 record["version"]
                 for record in status["versions"]
@@ -865,7 +877,7 @@ class WebUIService:
     def _panel_at(
         self, session: dict[str, Any], index: int
     ) -> tuple[np.ndarray, ThermalBox]:
-        """Return the cropped thermal panel, keeping a bounded LRU of decoded panels."""
+        """Return the cropped thermal panel, keeping a bounded cache of decoded panels."""
         cached = session["panels"].get(index)
         if cached is not None:
             return cached
@@ -909,6 +921,13 @@ class WebUIService:
                 "claimed_by_other": claimed_by_other,
                 "labeled_count": len(session["ui_labels"]) if current_only else len(labels),
             }
+        total = len(session["paths"])
+        window = ANNOTATION_GALLERY_WINDOW
+        start_idx = max(0, min(current - window // 2, total - window))
+        end_idx = min(start_idx + window, total)
+        for index in tuple(session["panels"]):
+            if not start_idx <= index < end_idx:
+                del session["panels"][index]
         panel, box = self._panel_at(session, current)
         image = self._image_at(session, current)
         displayed = (
@@ -946,10 +965,7 @@ class WebUIService:
         # to enlarge it), so they are kept large enough to judge focus quality.
         gallery: list[np.ndarray] = []
         gallery_indices: list[int] = []
-        total = len(session["paths"])
-        window = 8
-        start_idx = max(0, min(current - 3, total - window))
-        for idx in range(start_idx, min(start_idx + window, total)):
+        for idx in range(start_idx, end_idx):
             rgb = _load_thumb(idx)
             if rgb is None:
                 continue
@@ -1037,13 +1053,12 @@ class WebUIService:
         output_path.mkdir(parents=True, exist_ok=True)
         roi_database_path = workspace_dir / ROI_DATABASE_FILENAME
         baseline_labels: dict[str, str] = {}
-        if is_data_root:
-            baseline_database, _, _ = DatasetVersionStore(
-                root_path, root_path
-            ).active_paths()
+        if is_data_root and self.dataset_version_status(root_path)["versions"]:
+            baseline_database, _, _ = DatasetVersionStore(root_path, root_path).active_paths()
+            baseline_rows = load_image_annotations(baseline_database)
             baseline_labels = {
                 _source_key(Path(row["source_path"])): row["label"]
-                for row in load_image_annotations(baseline_database)
+                for row in baseline_rows
                 if row["source_path"]
             }
         resolved_image_dir = image_dir.resolve()
@@ -1137,7 +1152,8 @@ class WebUIService:
         }
 
     def save_label(
-        self, session_id: str, label: str, advance: bool = True, *,
+        self, session_id: str, label: str,
+        advance: bool = True, *,
         overwrite: bool = False,
     ) -> dict[str, Any]:
         session = self.get_annotation_session(session_id)
@@ -1294,7 +1310,54 @@ class WebUIService:
 
     def start_training(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._dataset_version_lock:
+            dataset_root = str(payload.get("dataset_root", "")).strip()
+            self.jobs.require_available()
+            if dataset_root:
+                root = Path(dataset_root).expanduser().resolve()
+                store = self._dataset_version_store(root)
+                self.dataset_version_status(root)
+                if not store.initialized():
+                    databases = (
+                        path for path in root.rglob(ROI_DATABASE_FILENAME)
+                        if path.is_file() and not path.is_symlink()
+                        and store.root not in path.resolve().parents
+                    )
+                    if not any(load_image_annotations(path) for path in databases):
+                        raise ValueError("尚无标注，请先在图片标注页标注图片。")
             options = _validate_training_options(payload)
+            if dataset_root:
+                status = self.dataset_version_status(dataset_root)
+                active = next(
+                    (
+                        record for record in status["versions"]
+                        if record["version"] == status["active_version"]
+                    ),
+                    None,
+                )
+                if active is None:
+                    raise ValueError("当前数据集版本不存在，请检查数据集版本记录。")
+                if active["sample_count"] == 0:
+                    if any(record["sample_count"] > 0 for record in status["versions"]):
+                        raise ValueError("当前数据集版本不可用，请切换到包含标注的版本。")
+                    root = Path(dataset_root).expanduser().resolve()
+                    pending_database = root / ROI_DATABASE_FILENAME
+                    if not pending_database.is_file() or not load_image_annotations(pending_database):
+                        raise ValueError("尚无标注，请先在图片标注页标注图片。")
+                    store = self._dataset_version_store(root)
+                    created = store.import_labeled_images(
+                        {}, config=load_config(self.config_path),
+                        max_upload_bytes=MAX_UPLOAD_BYTES,
+                    )
+                    database, image_root, version = store.active_paths()
+                    options["database"] = str(database.resolve())
+                    options["image_root"] = str(image_root.resolve())
+                    options["output"] = str((root / "runs" / f"dataset-v{version:04d}").resolve())
+                    try:
+                        return self.jobs.start(options)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        raise RuntimeError(
+                            f'数据集版本 v{created["active_version"]:04d} 已创建，但训练启动失败：{exc}'
+                        ) from exc
             return self.jobs.start(options)
 
     def training_status(self, job_id: str) -> dict[str, Any]:

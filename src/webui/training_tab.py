@@ -17,7 +17,8 @@ def build_training_tab(
     model_info: gr.Markdown,
 ) -> None:
     gr.Markdown(
-        "导入新版本后自动使用默认参数排队训练；手动训练读取当前生效版本，"
+        "首次训练会将已有标注创建为 V0 基础数据集版本，并使用本页参数训练；"
+        "之后手动训练读取当前生效版本，数据集版本页导入新版本后使用默认参数排队训练。"
         "已有任务运行或排队时不能手动启动。模型输出到 `data/runs/dataset-vNNNN/`。"
         "默认使用预训练 MobileNetV3-Large、30 轮、batch 16、输入 224、学习率 0.0001；"
         "这是适合当前小数据集的推荐起点，不代表已通过超参数搜索验证为最优。",
@@ -120,7 +121,7 @@ def build_training_tab(
                     "pretrained": pretrained,
                 }
             )
-        except RuntimeError as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             raise gr.Error(str(exc)) from exc
         job_id = started["job_id"]
         while True:

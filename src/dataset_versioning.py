@@ -91,18 +91,30 @@ class DatasetVersionStore:
                 return record
         raise ValueError(f"unknown dataset version: {version}")
 
-    def ensure_initialized(self) -> dict[str, Any]:
-        if self.manifest_path.exists():
-            return self._read_manifest()
-        if self.root.exists() and any(self.root.iterdir()):
+    def check_uninitialized(self) -> None:
+        if not self.root.exists():
+            return
+        for path in self.root.iterdir():
+            if path == self.assets_dir and path.is_dir() and not path.is_symlink():
+                continue
+            if (
+                path == self.versions_dir and path.is_dir()
+                and not path.is_symlink() and not any(path.iterdir())
+            ):
+                continue
             raise ValueError(
                 f"dataset version directory exists without a manifest: {self.root}"
             )
 
+    def ensure_initialized(self) -> dict[str, Any]:
+        if self.manifest_path.exists():
+            return self._read_manifest()
+        self.check_uninitialized()
+
         self.versions_dir.mkdir(parents=True, exist_ok=True)
         (self.assets_dir / "images").mkdir(parents=True, exist_ok=True)
         (self.assets_dir / "sources").mkdir(parents=True, exist_ok=True)
-        version = 1
+        version = 0
         final_dir = self._version_dir(self.versions_dir, version)
         staging_dir = self.versions_dir / f".{final_dir.name}-{uuid.uuid4().hex}.tmp"
         staging_dir.mkdir()
@@ -136,6 +148,21 @@ class DatasetVersionStore:
                         Path("legacy") / location / relative
                     ).as_posix()
                     destination = self.assets_dir / asset_relative
+                    if destination.exists() and (
+                        not destination.is_file()
+                        or self._sha256_file(destination) != self._sha256_file(source_image)
+                    ):
+                        digest = self._sha256_file(source_image)
+                        asset_relative = (
+                            Path("legacy") / location / relative.parent
+                            / f"{digest}_{relative.name}"
+                        ).as_posix()
+                        destination = self.assets_dir / asset_relative
+                        if destination.exists() and (
+                            not destination.is_file()
+                            or self._sha256_file(destination) != digest
+                        ):
+                            raise ValueError(f"conflicting baseline asset: {destination}")
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     if not destination.exists():
                         shutil.copy2(source_image, destination)

@@ -449,7 +449,9 @@ def test_web_annotation_workspace_navigate_and_label(monkeypatch, tmp_path) -> N
     assert len(current["gallery"]) == 2
     assert len(current["gallery_indices"]) == 2
     assert current["preview_errors"] == []
-    saved = service.save_label(session_id, label="sharp", advance=True)
+    saved = service.save_label(
+        session_id, label="sharp", advance=True
+    )
     assert saved["index"] == 1
     assert saved["label"] is None
 
@@ -492,6 +494,105 @@ def test_web_annotation_workspace_navigate_and_label(monkeypatch, tmp_path) -> N
     assert restarted_first["roi"] == {"x": 0, "y": 0, "width": 64, "height": 64}
 
 
+def test_annotation_navigation_reuses_panels_for_the_visible_gallery(
+    monkeypatch, tmp_path
+) -> None:
+    config = tmp_path / "default.yaml"
+    config.write_text("image:\n  max_dimension: 12000\n", encoding="utf-8")
+    monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    for index in range(webui_service.ANNOTATION_GALLERY_WINDOW):
+        assert cv2.imwrite(
+            str(workspace / f"frame-{index:02}.png"),
+            np.full((32, 32, 3), 40 + index, dtype=np.uint8),
+        )
+
+    calls = 0
+    extract = webui_service.extract_thermal_roi
+
+    def count_extract(image):
+        nonlocal calls
+        calls += 1
+        return extract(image)
+
+    monkeypatch.setattr(webui_service, "extract_thermal_roi", count_extract)
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    session = service.get_annotation_session(session_id)
+    first = service.render_annotation(session, original=False, current_only=True)
+    assert len(first["gallery"]) == webui_service.ANNOTATION_GALLERY_WINDOW
+    assert calls == webui_service.ANNOTATION_GALLERY_WINDOW
+
+    second = service.navigate(session_id, 1, current_only=True)
+    assert second["index"] == 1
+    assert calls == webui_service.ANNOTATION_GALLERY_WINDOW
+
+
+def test_annotation_gallery_window_tracks_current_image(monkeypatch, tmp_path) -> None:
+    config = tmp_path / "default.yaml"
+    config.write_text("image:\n  max_dimension: 12000\n", encoding="utf-8")
+    monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    for index in range(24):
+        assert cv2.imwrite(
+            str(workspace / f"frame-{index:02}.png"),
+            np.full((32, 32, 3), 40 + index, dtype=np.uint8),
+        )
+
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    for index, expected_start in ((0, 0), (8, 0), (12, 4), (23, 8)):
+        result = service.navigate(session_id, index, current_only=True)
+        assert result["gallery_indices"] == list(range(expected_start, expected_start + 16))
+        assert result["index"] == index
+
+
+def test_annotation_reverse_navigation_only_loads_entering_panel(
+    monkeypatch, tmp_path
+) -> None:
+    config = tmp_path / "default.yaml"
+    config.write_text("image:\n  max_dimension: 12000\n", encoding="utf-8")
+    monkeypatch.setenv("THERMAL_FOCUS_CONFIG", str(config))
+    monkeypatch.setattr(webui_service, "ROOT", tmp_path / "project")
+    workspace = tmp_path / "source" / "CameraA"
+    workspace.mkdir(parents=True)
+    for index in range(24):
+        assert cv2.imwrite(
+            str(workspace / f"frame-{index:02}.png"),
+            np.full((32, 32, 3), 40 + index, dtype=np.uint8),
+        )
+
+    calls = []
+    extract = webui_service.extract_thermal_roi
+
+    def count_extract(image):
+        calls.append(int(image[0, 0, 0]))
+        return extract(image)
+
+    monkeypatch.setattr(webui_service, "extract_thermal_roi", count_extract)
+    service = WebUIService()
+    session_id = service.start_annotation(workspace.parent, "CameraA")["session_id"]
+    before = service.navigate(session_id, 12, current_only=True)
+    calls.clear()
+    after = service.navigate(session_id, 11, current_only=True)
+
+    assert calls == [43]
+    assert after["gallery_indices"] == list(range(3, 19))
+    for previous_image, current_image in zip(before["gallery"][:-1], after["gallery"][1:]):
+        np.testing.assert_array_equal(current_image, previous_image)
+
+    calls.clear()
+    forward = service.navigate(session_id, 12, current_only=True)
+    assert calls == [59]
+    assert forward["gallery_indices"] == before["gallery_indices"]
+    for previous_image, current_image in zip(before["gallery"], forward["gallery"]):
+        np.testing.assert_array_equal(current_image, previous_image)
+
+
 def test_annotation_can_relabel_and_advance_to_the_next_labeled_image(
     monkeypatch, tmp_path
 ) -> None:
@@ -513,7 +614,9 @@ def test_annotation_can_relabel_and_advance_to_the_next_labeled_image(
     service.save_label(session_id, "sharp", advance=False)
     service.navigate(session_id, 0)
 
-    updated = service.save_label(session_id, "defocused", overwrite=True)
+    updated = service.save_label(
+        session_id, "defocused", overwrite=True
+    )
     assert updated["saved"]["label"] == "defocused"
     assert updated["index"] == 1
     assert updated["label"] == "sharp"
@@ -521,7 +624,9 @@ def test_annotation_can_relabel_and_advance_to_the_next_labeled_image(
         row["label"] for row in load_image_annotations(workspace / "annotations.sqlite3")
     ] == ["defocused", "sharp"]
 
-    last = service.save_label(session_id, "defocused", overwrite=True)
+    last = service.save_label(
+        session_id, "defocused", overwrite=True
+    )
     assert last["index"] == 1
     assert last["label"] == "defocused"
 
@@ -668,11 +773,15 @@ def test_current_only_navigation_refreshes_label_and_keeps_local_count(
         assert len(looked_up) >= 5
 
     service.navigate(session_id, 0, current_only=True)
-    service.save_label(session_id, "sharp", advance=False, overwrite=True)
+    service.save_label(
+        session_id, "sharp", advance=False, overwrite=True
+    )
     assert service.render_annotation(session, original=False, current_only=True)["labeled_count"] == 1
     service._release_annotation_claim(other_id, service.get_annotation_session(other_id))
     service.navigate(session_id, 2, current_only=True)
-    service.save_label(session_id, "sharp", advance=False, overwrite=True)
+    service.save_label(
+        session_id, "sharp", advance=False, overwrite=True
+    )
     assert service.render_annotation(session, original=False, current_only=True)["labeled_count"] == 2
     reloaded = service.start_annotation(workspace.parent, "CameraA")["session_id"]
     assert service.render_annotation(
@@ -835,7 +944,9 @@ def test_annotation_queue_assigns_distinct_images_across_web_sessions(
 
     first_saved = service.save_label(first["session_id"], "sharp")
     assert first_saved["index"] == 2
-    service.save_label(second["session_id"], "defocused", advance=False)
+    service.save_label(
+        second["session_id"], "defocused", advance=False
+    )
     service.save_label(first["session_id"], "defocused")
     first_session = service.get_annotation_session(first["session_id"])
     claim_key = service._annotation_claim_key(first_session, 3)
@@ -967,13 +1078,15 @@ def test_web_annotation_rejects_invalid_label_and_image_index(monkeypatch, tmp_p
     session_id = created["session_id"]
 
     with pytest.raises(ValueError, match="label must be one of"):
-        service.save_label(session_id, label="valid_target")
+        service.save_label(
+            session_id, label="valid_target"
+        )
     with pytest.raises(ValueError, match="image index is out of range"):
         service.navigate(session_id, 5)
     assert load_image_annotations(source_dir / "annotations.sqlite3") == []
 
 
-def test_web_annotation_supports_grouped_workspace(monkeypatch, tmp_path) -> None:
+def test_web_annotation_supports_workspace(monkeypatch, tmp_path) -> None:
     config = tmp_path / "default.yaml"
     config.write_text(
         "image:\n  max_dimension: 12000\n",

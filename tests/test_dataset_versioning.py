@@ -35,6 +35,7 @@ def _seed_baseline(data_root: Path) -> None:
         data_root / "annotations.sqlite3",
         {"image_path": "images/baseline.png", "label": "sharp", "source_path": str(crop)},
     )
+    DatasetVersionStore(data_root, data_root).ensure_initialized()
 
 
 def test_legacy_borderline_relabel_preserves_snapshot_and_enables_new_version(
@@ -51,6 +52,7 @@ def test_legacy_borderline_relabel_preserves_snapshot_and_enables_new_version(
     )
     with sqlite3.connect(data_root / "annotations.sqlite3") as connection:
         connection.execute("UPDATE image_annotations SET label = 'borderline'")
+    DatasetVersionStore(data_root, data_root).ensure_initialized()
     monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
     service = WebUIService()
     monkeypatch.setattr(
@@ -66,9 +68,9 @@ def test_legacy_borderline_relabel_preserves_snapshot_and_enables_new_version(
         service.create_annotation_version(data_root)
     assert service.save_label(session["session_id"], "defocused")["saved"]["label"] == "defocused"
     status = service.create_annotation_version(data_root)
-    assert status["active_version"] == 2
-    old_db = data_root / "dataset_versions" / "versions" / "v0001" / "annotations.sqlite3"
-    new_db = data_root / "dataset_versions" / "versions" / "v0002" / "annotations.sqlite3"
+    assert status["active_version"] == 1
+    old_db = data_root / "dataset_versions" / "versions" / "v0000" / "annotations.sqlite3"
+    new_db = data_root / "dataset_versions" / "versions" / "v0001" / "annotations.sqlite3"
     with sqlite3.connect(old_db) as connection:
         assert connection.execute("SELECT label FROM image_annotations").fetchone()[0] == "borderline"
     assert load_annotations(new_db, image_root=data_root / "dataset_versions" / "assets")["label"].tolist() == ["defocused"]
@@ -104,9 +106,9 @@ def test_snapshot_with_unresolved_legacy_labels_cannot_be_published(
     service.save_label(session, "sharp")
     with pytest.raises(ValueError, match="1 条旧临界标注"):
         service.create_annotation_version(data_root)
-    assert store.status()["active_version"] == 1
+    assert store.status()["active_version"] == 0
     service.save_label(session, "defocused")
-    assert service.create_annotation_version(data_root)["active_version"] == 2
+    assert service.create_annotation_version(data_root)["active_version"] == 1
 
 
 def test_empty_dataset_requires_annotation_version_before_management_and_prediction(
@@ -120,7 +122,10 @@ def test_empty_dataset_requires_annotation_version_before_management_and_predict
     monkeypatch.setattr(webui_service, "ROOT", project)
     monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
     service = WebUIService()
-    assert service.dataset_version_status(data_root)["versions"][0]["sample_count"] == 0
+    assert service.dataset_version_status(data_root) == {
+        "active_version": None, "latest_version": None, "versions": [],
+    }
+    assert not (data_root / "dataset_versions").exists()
 
     for operation in (
         lambda: service.import_labeled_dataset(data_root, {}),
@@ -134,6 +139,29 @@ def test_empty_dataset_requires_annotation_version_before_management_and_predict
         service.create_annotation_version(data_root)
 
 
+def test_viewing_annotations_does_not_create_first_version(tmp_path: Path, monkeypatch) -> None:
+    import webui_service
+
+    data_root = tmp_path / "data"
+    source = data_root / "images_source" / "frame.png"
+    _write_image(source)
+    save_panel_label(
+        data_root, data_root / "annotations.sqlite3", source, "sharp",
+        np.full((16, 16, 3), 100, dtype=np.uint8),
+    )
+    monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
+    service = WebUIService()
+
+    session = service.start_annotation(data_root)
+
+    assert service.annotation_status(session["session_id"])["label"] == "sharp"
+    assert service.dataset_version_status(data_root)["versions"] == []
+    assert not (data_root / "dataset_versions").exists()
+    with pytest.raises(ValueError, match="must be positive"):
+        service.start_training({"dataset_root": str(data_root), "epochs": 0})
+    assert not (data_root / "dataset_versions").exists()
+
+
 def test_annotation_version_queues_training_and_unlocks_management(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -145,7 +173,7 @@ def test_annotation_version_queues_training_and_unlocks_management(
     monkeypatch.setattr(webui_service, "ROOT", project)
     monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
     service = WebUIService()
-    service.dataset_version_status(data_root)
+    DatasetVersionStore(data_root, data_root).ensure_initialized()
     crop = data_root / "images" / "crop.png"
     _write_image(crop)
     save_image_annotation(
@@ -160,15 +188,89 @@ def test_annotation_version_queues_training_and_unlocks_management(
     )
 
     result = service.create_annotation_version(data_root)
-    assert result["active_version"] == 2
+    assert result["active_version"] == 1
     assert result["versions"][1]["sample_count"] == 1
     assert queued[0][1] == {"enqueue": True}
     service.require_dataset_version(data_root, active=True)
 
-    service.activate_dataset_version(data_root, 1)
+    service.activate_dataset_version(data_root, 0)
     with pytest.raises(ValueError, match="请切换到包含标注的版本"):
         service.require_dataset_version(data_root, active=True)
-    service.activate_dataset_version(data_root, 2)
+    service.activate_dataset_version(data_root, 1)
+
+
+def test_training_creates_first_usable_version_with_requested_parameters(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import webui_service
+
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
+    service = WebUIService()
+    DatasetVersionStore(data_root, data_root).ensure_initialized()
+    crop = data_root / "images" / "crop.png"
+    _write_image(crop)
+    save_image_annotation(
+        data_root / "annotations.sqlite3",
+        {"image_path": "images/crop.png", "label": "sharp", "source_path": str(crop)},
+    )
+    queued = []
+    monkeypatch.setattr(
+        service.jobs, "start",
+        lambda options, **kwargs: queued.append((options, kwargs))
+        or {"job_id": "test", "status": "queued", "output": options["output"]},
+    )
+
+    with pytest.raises(ValueError, match="请先准备包含已标注数据的基础版本"):
+        service.import_labeled_dataset(data_root, {})
+    with pytest.raises(ValueError, match="must be positive"):
+        service.start_training({"dataset_root": str(data_root), "epochs": 0})
+    assert service.dataset_version_status(data_root)["latest_version"] == 0
+
+    result = service.start_training({
+        "dataset_root": str(data_root), "epochs": 7, "batch_size": 4,
+        "learning_rate": 0.0003, "device": "cpu", "pretrained": False,
+    })
+
+    status = service.dataset_version_status(data_root)
+    assert result["job_id"] == "test"
+    assert status["active_version"] == 1
+    assert status["versions"][1]["sample_count"] == 1
+    options, kwargs = queued[0]
+    assert kwargs == {}
+    assert Path(options["database"]).parent.name == "v0001"
+    assert Path(options["output"]).name == "dataset-v0001"
+    assert (options["epochs"], options["batch_size"], options["learning_rate"]) == (7, 4, 0.0003)
+    assert options["device"] == "cpu" and options["pretrained"] is False
+    service.activate_dataset_version(data_root, 0)
+    with pytest.raises(ValueError, match="请切换到包含标注的版本"):
+        service.start_training({"dataset_root": str(data_root)})
+    assert service.dataset_version_status(data_root)["latest_version"] == 1
+
+
+def test_first_training_with_no_annotations_or_busy_queue_does_not_create_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import webui_service
+
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    monkeypatch.setattr(webui_service, "load_config", lambda _: _config())
+    service = WebUIService()
+    DatasetVersionStore(data_root, data_root).ensure_initialized()
+    with pytest.raises(ValueError, match="尚无标注"):
+        service.start_training({"dataset_root": str(data_root)})
+    crop = data_root / "images" / "crop.png"
+    _write_image(crop)
+    save_image_annotation(
+        data_root / "annotations.sqlite3",
+        {"image_path": "images/crop.png", "label": "sharp", "source_path": str(crop)},
+    )
+    service.jobs._job = {"job_id": "busy"}
+    with pytest.raises(RuntimeError, match="already running"):
+        service.start_training({"dataset_root": str(data_root)})
+    assert service.dataset_version_status(data_root)["latest_version"] == 0
 
 
 def test_import_creates_immutable_incrementing_versions_and_rolls_back(tmp_path: Path) -> None:
@@ -179,27 +281,27 @@ def test_import_creates_immutable_incrementing_versions_and_rolls_back(tmp_path:
     first = store.import_labeled_images(
         {"sharp": [original]}, config=_config(), max_upload_bytes=1024 * 1024
     )
-    assert first["active_version"] == 2
-    assert first["latest_version"] == 2
-    database_v1 = store._version_dir(store.versions_dir, 1) / "annotations.sqlite3"
-    database_v2 = store._version_dir(store.versions_dir, 2) / "annotations.sqlite3"
+    assert first["active_version"] == 1
+    assert first["latest_version"] == 1
+    database_v1 = store._version_dir(store.versions_dir, 0) / "annotations.sqlite3"
+    database_v2 = store._version_dir(store.versions_dir, 1) / "annotations.sqlite3"
     assert sqlite3.connect(database_v1).execute(
         "SELECT COUNT(*) FROM image_annotations"
     ).fetchone()[0] == 0
     assert len(load_annotations(database_v2, image_root=store.assets_dir)) == 1
 
-    store.activate(1)
-    assert store.active_paths()[2] == 1
+    store.activate(0)
+    assert store.active_paths()[2] == 0
     next_image = tmp_path / "borderline.png"
     _write_image(next_image, 20)
     third = store.import_labeled_images(
         {"defocused": [next_image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
-    assert third["active_version"] == 3
-    assert third["latest_version"] == 3
-    assert [record["version"] for record in third["versions"]] == [1, 2, 3]
+    assert third["active_version"] == 2
+    assert third["latest_version"] == 2
+    assert [record["version"] for record in third["versions"]] == [0, 1, 2]
     assert len(load_annotations(store.active_paths()[0], image_root=store.assets_dir)) == 1
-    assert (output / "dataset_versions" / "versions" / "v0002" / "annotations.sqlite3").is_file()
+    assert (output / "dataset_versions" / "versions" / "v0001" / "annotations.sqlite3").is_file()
 
 
 def test_delete_removes_non_active_snapshot_without_reusing_version_numbers(
@@ -221,18 +323,18 @@ def test_delete_removes_non_active_snapshot_without_reusing_version_numbers(
         {"defocused": [second_image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
 
-    result = store.delete(2)
+    result = store.delete(1)
 
-    assert result["active_version"] == 3
-    assert result["latest_version"] == 3
-    assert [record["version"] for record in result["versions"]] == [1, 3]
-    assert not store._version_dir(store.versions_dir, 2).exists()
+    assert result["active_version"] == 2
+    assert result["latest_version"] == 2
+    assert [record["version"] for record in result["versions"]] == [0, 2]
+    assert not store._version_dir(store.versions_dir, 1).exists()
     assert any((store.assets_dir / "images").iterdir())
 
     next_status = store.import_labeled_images(
         {"defocused": [third_image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
-    assert next_status["active_version"] == 4
+    assert next_status["active_version"] == 3
 
 
 def test_delete_active_version_switches_to_latest_usable_version_atomically(
@@ -244,7 +346,7 @@ def test_delete_active_version_switches_to_latest_usable_version_atomically(
     store.import_labeled_images(
         {"sharp": [image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
-    active_dir = store._version_dir(store.versions_dir, 2)
+    active_dir = store._version_dir(store.versions_dir, 1)
 
     with monkeypatch.context() as patch:
         def fail_write(_manifest):
@@ -252,16 +354,16 @@ def test_delete_active_version_switches_to_latest_usable_version_atomically(
 
         patch.setattr(store, "_write_manifest", fail_write)
         with pytest.raises(OSError, match="manifest write failed"):
-            store.delete(2)
-    assert store.status()["active_version"] == 2
+            store.delete(1)
+    assert store.status()["active_version"] == 1
     assert active_dir.is_dir()
 
-    result = store.delete(2)
-    assert result["active_version"] == 1
-    assert [record["version"] for record in result["versions"]] == [1]
+    result = store.delete(1)
+    assert result["active_version"] == 0
+    assert [record["version"] for record in result["versions"]] == [0]
     assert not active_dir.exists()
     with pytest.raises(ValueError):
-        store.delete(1)
+        store.delete(0)
 
 
 def test_delete_active_version_skips_unusable_newer_versions(tmp_path: Path) -> None:
@@ -272,12 +374,12 @@ def test_delete_active_version_skips_unusable_newer_versions(tmp_path: Path) -> 
         store.import_labeled_images(
             {"sharp": [image]}, config=_config(), max_upload_bytes=1024 * 1024
         )
-    store._version_dir(store.versions_dir, 2).joinpath("annotations.sqlite3").unlink()
+    store._version_dir(store.versions_dir, 1).joinpath("annotations.sqlite3").unlink()
 
-    status = store.delete(3)
+    status = store.delete(2)
 
-    assert status["active_version"] == 1
-    assert [record["version"] for record in status["versions"]] == [1, 2]
+    assert status["active_version"] == 0
+    assert [record["version"] for record in status["versions"]] == [0, 1]
 
 
 def test_first_import_preserves_existing_labeled_baseline(tmp_path: Path) -> None:
@@ -300,9 +402,9 @@ def test_first_import_preserves_existing_labeled_baseline(tmp_path: Path) -> Non
         {"sharp": [incoming]}, config=_config(), max_upload_bytes=1024 * 1024
     )
 
-    assert status["active_version"] == 2
-    database_v1 = store._version_dir(store.versions_dir, 1) / "annotations.sqlite3"
-    database_v2 = store._version_dir(store.versions_dir, 2) / "annotations.sqlite3"
+    assert status["active_version"] == 1
+    database_v1 = store._version_dir(store.versions_dir, 0) / "annotations.sqlite3"
+    database_v2 = store._version_dir(store.versions_dir, 1) / "annotations.sqlite3"
     assert len(load_annotations(database_v1, image_root=store.assets_dir)) == 1
     assert len(load_annotations(database_v2, image_root=store.assets_dir)) == 2
 
@@ -318,26 +420,62 @@ def test_import_rejects_duplicate_and_invalid_images_without_new_version(tmp_pat
         store.import_labeled_images(
             {"defocused": [image]}, config=_config(), max_upload_bytes=1024 * 1024
         )
-    assert store.status()["latest_version"] == 2
+    assert store.status()["latest_version"] == 1
 
     with pytest.raises(ValueError, match="unsupported focus-quality label"):
         store.import_labeled_images(
             {"invalid": [image]}, config=_config(), max_upload_bytes=1024 * 1024
         )
-    assert store.status()["latest_version"] == 2
+    assert store.status()["latest_version"] == 1
 
 
-def test_status_initializes_the_data_directory_as_version_one(tmp_path: Path) -> None:
+def test_status_initializes_the_data_directory_as_version_zero(tmp_path: Path) -> None:
     store, _ = _store(tmp_path)
 
     status = store.status()
-    assert status["active_version"] == 1
-    assert status["latest_version"] == 1
+    assert status["active_version"] == 0
+    assert status["latest_version"] == 0
     assert status["versions"][0]["sample_count"] == 0
     assert store.root.exists()
 
 
-def test_version_one_collects_existing_data_subfolder_annotations(tmp_path: Path) -> None:
+def test_initial_version_preserves_retained_assets_after_reset(tmp_path: Path) -> None:
+    store, data_root = _store(tmp_path)
+    crop = data_root / "images" / "crop.png"
+    _write_image(crop, 100)
+    save_image_annotation(
+        data_root / "annotations.sqlite3",
+        {"image_path": "images/crop.png", "label": "sharp", "source_path": str(crop)},
+    )
+    old_asset = store.assets_dir / "legacy" / "root" / "images" / "crop.png"
+    _write_image(old_asset, 20)
+    original_bytes = old_asset.read_bytes()
+    store.versions_dir.mkdir(parents=True)
+
+    assert WebUIService().dataset_version_status(data_root)["versions"] == []
+    status = store.status()
+    database, image_root, version = store.active_paths()
+    frame = load_annotations(database, image_root=image_root)
+
+    assert status["active_version"] == version == 0
+    assert old_asset.read_bytes() == original_bytes
+    assert Path(frame.iloc[0]["image_path"]).read_bytes() == crop.read_bytes()
+
+
+def test_initial_version_rejects_untracked_version_files(tmp_path: Path) -> None:
+    store, data_root = _store(tmp_path)
+    leftover = store.versions_dir / "v0004" / "annotations.sqlite3"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_bytes(b"existing")
+
+    with pytest.raises(ValueError, match="without a manifest"):
+        WebUIService().dataset_version_status(data_root)
+    with pytest.raises(ValueError, match="without a manifest"):
+        store.ensure_initialized()
+    assert leftover.read_bytes() == b"existing"
+
+
+def test_version_zero_collects_existing_data_subfolder_annotations(tmp_path: Path) -> None:
     store, data_root = _store(tmp_path)
     legacy = data_root / "older-dataset"
     crop = legacy / "images" / "known.png"
@@ -354,9 +492,9 @@ def test_version_one_collects_existing_data_subfolder_annotations(tmp_path: Path
     status = store.status()
     database, image_root, version = store.active_paths()
 
-    assert status["active_version"] == 1
+    assert status["active_version"] == 0
     assert status["versions"][0]["sample_count"] == 1
-    assert version == 1
+    assert version == 0
     assert len(load_annotations(database, image_root=image_root)) == 1
 
 
@@ -384,7 +522,7 @@ def test_version_import_publishes_new_annotations_from_data_root(tmp_path: Path)
 
     database, image_root, version = store.active_paths()
     frame = load_annotations(database, image_root=image_root)
-    assert version == 2
+    assert version == 1
     assert len(frame) == 2
     assert set(frame["label"]) == {"sharp", "defocused"}
     assert status["versions"][0]["sample_count"] == 0
@@ -435,14 +573,14 @@ def test_training_uses_the_active_dataset_snapshot(tmp_path: Path, monkeypatch) 
         / "data"
         / "dataset_versions"
         / "versions"
-        / "v0002"
+        / "v0001"
         / "annotations.sqlite3"
     )
     assert options["image_root"] == str(
         project / "data" / "dataset_versions" / "assets"
     )
     assert options["output"] == str(
-        (project / "data" / "runs" / "dataset-v0002").resolve()
+        (project / "data" / "runs" / "dataset-v0001").resolve()
     )
 
 
@@ -474,7 +612,7 @@ def test_import_queues_each_created_version_even_after_rollback(tmp_path: Path, 
     monkeypatch.setattr(webui_service.subprocess, "Popen", popen)
     service = WebUIService()
     first = service.import_labeled_dataset(data_root, {"sharp": [incoming]})
-    service.activate_dataset_version(data_root, 1)
+    service.activate_dataset_version(data_root, 0)
     second = service.import_labeled_dataset(data_root, {"sharp": [later]})
     assert first["training_job"]["status"] == "running"
     assert second["training_job"]["status"] == "queued"
@@ -483,15 +621,15 @@ def test_import_queues_each_created_version_even_after_rollback(tmp_path: Path, 
     assert versions[1]["training"]["status"] == "running"
     assert versions[2]["training"]["status"] == "queued"
 
-    service.activate_dataset_version(data_root, 1)
+    service.activate_dataset_version(data_root, 0)
     gate.set()
     deadline = time.monotonic() + 5
     while len(commands) < 2 and time.monotonic() < deadline:
         time.sleep(0.01)
     assert len(commands) == 2
     database = commands[1][commands[1].index("--database") + 1]
-    assert Path(database) == data_root / "dataset_versions" / "versions" / "v0003" / "annotations.sqlite3"
-    assert Path(second["training_job"]["output"]) == data_root / "runs" / "dataset-v0003"
+    assert Path(database) == data_root / "dataset_versions" / "versions" / "v0002" / "annotations.sqlite3"
+    assert Path(second["training_job"]["output"]) == data_root / "runs" / "dataset-v0002"
 
 
 def test_import_reports_when_created_version_cannot_be_queued(tmp_path: Path, monkeypatch) -> None:
@@ -509,9 +647,9 @@ def test_import_reports_when_created_version_cannot_be_queued(tmp_path: Path, mo
 
     monkeypatch.setattr(webui_service, "_validate_training_options", fail)
     service = WebUIService()
-    with pytest.raises(RuntimeError, match="v0002 已创建.*invalid options"):
+    with pytest.raises(RuntimeError, match="v0001 已创建.*invalid options"):
         service.import_labeled_dataset(data_root, {"sharp": [incoming]})
-    assert service.dataset_version_status(data_root)["active_version"] == 2
+    assert service.dataset_version_status(data_root)["active_version"] == 1
 
 
 def test_service_deletes_version_and_training_output_but_rejects_busy_version(
@@ -539,7 +677,7 @@ def test_service_deletes_version_and_training_output_but_rejects_busy_version(
     )
     service.import_labeled_dataset(data_root, {"sharp": [first]})
     service.import_labeled_dataset(data_root, {"defocused": [second]})
-    service.activate_dataset_version(data_root, 1)
+    service.activate_dataset_version(data_root, 0)
 
     monkeypatch.setattr(
         service.jobs,
@@ -547,10 +685,10 @@ def test_service_deletes_version_and_training_output_but_rejects_busy_version(
         lambda _: {"job_id": "queued", "status": "queued", "return_code": None},
     )
     with pytest.raises(RuntimeError, match="training job is queued"):
-        service.delete_dataset_version(data_root, 3)
-    assert not (data_root / "runs" / "dataset-v0003").exists()
+        service.delete_dataset_version(data_root, 2)
+    assert not (data_root / "runs" / "dataset-v0002").exists()
 
-    output = data_root / "runs" / "dataset-v0002"
+    output = data_root / "runs" / "dataset-v0001"
     output.mkdir(parents=True)
     (output / "best.pt").write_bytes(b"weights")
     monkeypatch.setattr(
@@ -559,7 +697,7 @@ def test_service_deletes_version_and_training_output_but_rejects_busy_version(
         lambda _: {"job_id": "test", "status": "running", "return_code": None},
     )
     with pytest.raises(RuntimeError, match="training job is running"):
-        service.delete_dataset_version(data_root, 2)
+        service.delete_dataset_version(data_root, 1)
     assert output.is_dir()
 
     monkeypatch.setattr(
@@ -567,10 +705,10 @@ def test_service_deletes_version_and_training_output_but_rejects_busy_version(
         "latest_for_output",
         lambda _: {"job_id": "test", "status": "completed", "return_code": 0},
     )
-    result = service.delete_dataset_version(data_root, 2)
+    result = service.delete_dataset_version(data_root, 1)
 
-    assert [record["version"] for record in result["versions"]] == [1, 3]
-    assert not (data_root / "dataset_versions" / "versions" / "v0002").exists()
+    assert [record["version"] for record in result["versions"]] == [0, 2]
+    assert not (data_root / "dataset_versions" / "versions" / "v0001").exists()
     assert not output.exists()
 
 
@@ -583,7 +721,7 @@ def test_service_deletes_active_version_only_after_its_training_finishes(
     store.import_labeled_images(
         {"sharp": [image]}, config=_config(), max_upload_bytes=1024 * 1024
     )
-    output = data_root / "runs" / "dataset-v0002"
+    output = data_root / "runs" / "dataset-v0001"
     output.mkdir(parents=True)
     (output / "best.pt").write_bytes(b"weights")
     service = WebUIService()
@@ -592,11 +730,11 @@ def test_service_deletes_active_version_only_after_its_training_finishes(
         lambda _: {"job_id": "test", "status": "running", "return_code": None},
     )
     with pytest.raises(RuntimeError, match="training job is running"):
-        service.delete_dataset_version(data_root, 2)
-    assert store.status()["active_version"] == 2
+        service.delete_dataset_version(data_root, 1)
+    assert store.status()["active_version"] == 1
     assert output.is_dir()
 
     monkeypatch.setattr(service.jobs, "latest_for_output", lambda _: None)
-    result = service.delete_dataset_version(data_root, 2)
-    assert result["active_version"] == 1
+    result = service.delete_dataset_version(data_root, 1)
+    assert result["active_version"] == 0
     assert not output.exists()

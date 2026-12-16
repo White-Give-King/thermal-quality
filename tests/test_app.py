@@ -209,7 +209,7 @@ def test_annotation_page_does_not_create_versions_or_queue_training() -> None:
     assert "create_version" not in callbacks
 
 
-def test_annotation_progress_is_below_filename_and_above_controls() -> None:
+def test_annotation_filename_and_progress_share_row_above_controls() -> None:
     components = demo.config["components"]
     label_id = next(
         item["id"] for item in components
@@ -237,6 +237,13 @@ def test_annotation_progress_is_below_filename_and_above_controls() -> None:
         item for item in components if "nav-row" in item["props"].get("elem_classes", [])
     )
     nav = find_layout(demo.config["layout"], nav_row["id"])
+    status_row = next(
+        item for item in components
+        if "annotation-status-row" in item["props"].get("elem_classes", [])
+    )
+    status = find_layout(demo.config["layout"], status_row["id"])
+    assert find_layout(status, filename["id"]) is not None
+    assert find_layout(status, counter["id"]) is not None
     assert find_layout(nav, label_id) is not None
     assert find_layout(nav, counter["id"]) is None
     assert not any(
@@ -257,6 +264,133 @@ def test_annotation_controls_only_offer_binary_labels() -> None:
     assert {"清晰", "不清晰"} <= buttons
     assert "临界" not in buttons
     assert "btn-borderline" not in demo.head
+
+
+def test_annotation_gallery_arrow_keys_do_not_reach_gallery_handler() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the browser shortcut script")
+    script = """
+const vm = require('node:vm');
+const head = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const clicks = [];
+class Element {
+    constructor(tagName, gallery) { this.tagName = tagName; this.gallery = gallery; }
+    closest() { return this.gallery ? this : null; }
+}
+global.Element = Element;
+global.window = {addEventListener() {}};
+global.document = {
+    addEventListener(type, handler, capture) { this.handler = handler; this.capture = capture; },
+    getElementById(id) {
+        return {hasAttribute: () => false, getAttribute: () => null, click: () => clicks.push(id)};
+    },
+};
+vm.runInThisContext(head.replace('<script>', '').replace('</script>', ''));
+function press(key, target) {
+    const event = {key, target, prevented: false, stopped: false,
+        preventDefault() { this.prevented = true; },
+        stopPropagation() { this.stopped = true; }};
+    document.handler(event);
+    return {prevented: event.prevented, stopped: event.stopped};
+}
+const gallery = press('ArrowRight', new Element('BUTTON', true));
+const outside = press('ArrowLeft', new Element('BUTTON', false));
+const input = press('ArrowRight', new Element('INPUT', true));
+console.log(JSON.stringify({capture: document.capture, gallery, outside, input, clicks}));
+"""
+    result = subprocess.run(
+        [node, "-e", script],
+        input=json.dumps(demo.head),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout) == {
+        "capture": True,
+        "gallery": {"prevented": True, "stopped": True},
+        "outside": {"prevented": True, "stopped": False},
+        "input": {"prevented": False, "stopped": False},
+        "clicks": ["btn-next", "btn-previous"],
+    }
+
+
+def test_thumbnail_selection_scrolls_once_after_gallery_refresh() -> None:
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the browser gallery script")
+    script = """
+const vm = require('node:vm');
+const head = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const handlers = {}, calls = [];
+class Element {
+    closest() { return this.thumbnail; }
+}
+global.Element = Element;
+global.window = {addEventListener() {}};
+global.document = {addEventListener(type, handler) { handlers[type] = handler; }};
+global.requestAnimationFrame = callback => callback();
+global.setTimeout = () => 1;
+global.clearTimeout = () => {};
+const strip = {
+    isConnected: true, scrollLeft: 100,
+    scrollTo(options) { calls.push(options); },
+    getBoundingClientRect() { return {left: 0, width: 400}; },
+    querySelector() { return {getBoundingClientRect: () => ({left: 300, width: 50})}; },
+};
+const thumbnail = {parentElement: strip, classList: {contains: () => false}};
+const target = new Element();
+target.thumbnail = thumbnail;
+vm.runInThisContext(head.replace('<script>', '').replace('</script>', ''));
+handlers.click({target});
+strip.scrollTo({left: 200, behavior: 'smooth'});
+strip.scrollTo({left: 300, behavior: 'smooth'});
+const before = calls.length;
+window.finishAnnotationThumbnailNavigation();
+window.finishAnnotationThumbnailNavigation();
+strip.scrollTo({left: 50, behavior: 'smooth'});
+console.log(JSON.stringify({before, calls}));
+"""
+    result = subprocess.run(
+        [node, "-e", script],
+        input=json.dumps(demo.head),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout) == {
+        "before": 0,
+        "calls": [
+            {"left": 225, "behavior": "smooth"},
+            {"left": 50, "behavior": "smooth"},
+        ],
+    }
+
+    gallery = next(
+        item["id"] for item in demo.config["components"]
+        if item["props"].get("elem_id") == "annotation-gallery"
+    )
+    selection = next(
+        item for item in demo.config["dependencies"]
+        if (gallery, "select") in item["targets"]
+    )
+    assert any(
+        item["trigger_after"] == selection["id"]
+        and item.get("js") == "() => window.finishAnnotationThumbnailNavigation()"
+        for item in demo.config["dependencies"]
+    )
 
 
 def test_inference_page_and_api_reject_empty_version(tmp_path, monkeypatch) -> None:
@@ -288,6 +422,62 @@ def test_dataset_version_buttons_have_compact_and_prominent_sizes() -> None:
     assert buttons["无法删除"]["size"] == "md"
     assert buttons["无法删除"]["min_width"] == 115
     assert "切换版本" not in buttons
+
+
+def test_empty_version_requires_training_page_to_create_first_version(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
+    import cv2
+    import numpy as np
+
+    from annotation_storage import save_image_annotation
+
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    service = webui_service.WebUIService()
+    service.dataset_version_status(data_root)
+    monkeypatch.setattr("webui.app.WebUIService", lambda: service)
+    ui = create_ui(enable_training=True)
+    refresh = next(item.fn for item in ui.fns.values() if item.fn.__name__ == "refresh_versions")
+    submit = next(item.fn for item in ui.fns.values() if item.fn.__name__ == "import_dataset")
+    train = next(item.fn for item in ui.fns.values() if item.fn.__name__ == "train")
+
+    _, _, _, button, sharp, defocused = refresh(str(data_root))
+    assert button.interactive is False
+    assert sharp["interactive"] is False and defocused["interactive"] is False
+    crop = data_root / "images" / "crop.png"
+    crop.parent.mkdir()
+    assert cv2.imwrite(str(crop), np.zeros((16, 16, 3), dtype=np.uint8))
+    save_image_annotation(
+        data_root / "annotations.sqlite3",
+        {"image_path": "images/crop.png", "label": "sharp", "source_path": str(crop)},
+    )
+
+    _, message, _, button, sharp, defocused = refresh(str(data_root))
+    assert button.interactive is False
+    assert sharp["interactive"] is False and defocused["interactive"] is False
+    assert "模型训练" in message
+    assert not (data_root / "dataset_versions").exists()
+    import pytest
+    with pytest.raises(gr.Error, match="请先准备包含已标注数据的基础版本"):
+        submit(str(data_root), None, None)
+    queued = []
+    monkeypatch.setattr(
+        service.jobs, "start",
+        lambda options, **kwargs: queued.append(options)
+        or {"job_id": "test", "status": "queued", "output": options["output"]},
+    )
+    monkeypatch.setattr(
+        service, "training_status",
+        lambda job_id: {"status": "running", "return_code": None, "log": ""},
+    )
+    next(train(str(data_root), 7, "resnet18", 4, 224, 0.0003, 42, "cpu", "", False))
+    assert service.dataset_version_status(data_root)["active_version"] == 0
+    assert Path(queued[0]["database"]).parent.name == "v0000"
+    assert queued[0]["epochs"] == 7 and queued[0]["architecture"] == "resnet18"
+    _, _, _, button, sharp, defocused = refresh(str(data_root))
+    assert button.interactive is True
+    assert sharp["interactive"] is True and defocused["interactive"] is True
 
 
 def test_dataset_version_training_details_are_at_the_bottom() -> None:
@@ -334,7 +524,7 @@ def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkey
     callbacks = {item.fn.__name__: item.fn for item in ui.fns.values()}
     events = {item.fn.__name__: item for item in ui.fns.values()}
 
-    _, _, delete_button, _ = callbacks["refresh_versions"](str(data_root))
+    _, _, delete_button, *_ = callbacks["refresh_versions"](str(data_root))
     assert delete_button.value == "删除所选版本"
     assert delete_button.interactive is True
     activate_event = events["activate_selected_version"]
@@ -347,20 +537,20 @@ def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkey
         )
     )
     activated = asyncio.run(
+        ui.process_api(activate_event, [None, 0], state=activation_session)
+    )
+    assert activated["data"][0]["value"] == 0
+    assert "已切换版本" in activated["data"][1]
+    assert store.status()["active_version"] == 0
+    asyncio.run(
         ui.process_api(activate_event, [None, 1], state=activation_session)
     )
-    assert activated["data"][0]["value"] == 1
-    assert "已切换版本" in activated["data"][1]
     assert store.status()["active_version"] == 1
-    asyncio.run(
-        ui.process_api(activate_event, [None, 2], state=activation_session)
-    )
-    assert store.status()["active_version"] == 2
 
     delete = callbacks["delete_version"]
-    _, cancelled_message, _, _, _ = delete(str(data_root), 2, False)
+    _, cancelled_message, *_ = delete(str(data_root), 1, False)
     assert "已取消删除" in cancelled_message
-    assert store.status()["active_version"] == 2
+    assert store.status()["active_version"] == 1
 
     delete_event = events["delete_version"]
     assert "window.confirm" in delete_event.js
@@ -372,15 +562,15 @@ def test_version_selection_activates_version_and_delete_prompts(tmp_path, monkey
     refreshed = asyncio.run(
         ui.process_api(events["refresh_versions"], [None], state=session)
     )
-    assert refreshed["data"][0]["value"] == 2
+    assert refreshed["data"][0]["value"] == 1
     result = asyncio.run(
-        ui.process_api(events["delete_version"], [None, 2, True], state=session)
+        ui.process_api(events["delete_version"], [None, 1, True], state=session)
     )
     assert result["data"][0]["value"] is None
     assert result["data"][0]["interactive"] is False
     assert result["data"][4]["interactive"] is False
-    assert "自动切换到最近可用版本 v0001" in result["data"][1]
-    assert store.status()["active_version"] == 1
+    assert "自动切换到最近可用版本 v0000" in result["data"][1]
+    assert store.status()["active_version"] == 0
     assert result["data"][3]["value"] == "无法删除"
     assert result["data"][3]["interactive"] is False
 
@@ -931,8 +1121,8 @@ def test_gallery_selection_refreshes_thumbnails_and_index_mapping(monkeypatch) -
     assert "**第 6 / 10 张**" in outputs[2]
     assert "已标注 **2 张**" in outputs[2]
     assert "当前标签：**清晰**" in outputs[2]
-    assert "  \n**输出目录：** C:/output" in outputs[2]
-    assert "**标注库：** C:/output/annotations.sqlite3" in outputs[2]
+    assert "输出目录" not in outputs[2]
+    assert "标注库" not in outputs[2]
     assert outputs[-1] == [4, 5, 6]
 
 
@@ -987,7 +1177,7 @@ def test_annotation_output_reuse_and_render_fallbacks() -> None:
     ]
 
 
-def test_begin_annotation_shows_paths_without_loaded_count_message(monkeypatch) -> None:
+def test_begin_annotation_shows_status_without_paths_or_loaded_count_message(monkeypatch) -> None:
     monkeypatch.setattr(
         webui_service.WebUIService,
         "start_annotation",
@@ -1023,8 +1213,9 @@ def test_begin_annotation_shows_paths_without_loaded_count_message(monkeypatch) 
 
     assert outputs[1] == ""
     assert "已载入 800 张" not in outputs[4]
-    assert "**输出目录：** C:/output" in outputs[4]
-    assert "**标注库：** C:/output/annotations.sqlite3" in outputs[4]
+    assert "**第 1 / 800 张**" in outputs[4]
+    assert "输出目录" not in outputs[4]
+    assert "标注库" not in outputs[4]
 
 
 def test_annotation_page_has_no_manual_roi_controls() -> None:
@@ -1077,7 +1268,7 @@ def test_annotation_gallery_provides_preview_without_separate_image_view() -> No
     assert "margin: auto !important;" in demo.css
     assert "max-height: min(75vh, 900px) !important;" in demo.css
     assert "#annotation-gallery .thumbnail-small {" in demo.css
-    assert "width: 84px !important;" in demo.css
+    assert "width: clamp(36px, calc((100vw - 32px) / 16), 84px) !important;" in demo.css
     assert "#annotation-gallery .preview .media-button {" in demo.css
     assert "height: calc(100% - 104px) !important;" in demo.css
     buttons = {
@@ -1102,7 +1293,7 @@ def test_annotation_gallery_provides_preview_without_separate_image_view() -> No
     assert "::-webkit-outer-spin-button" in demo.css
 
 
-def test_annotation_image_actions_keep_original_view_checkbox_state() -> None:
+def test_annotation_image_actions_keep_original_view_toggle_state() -> None:
     components = {item["id"]: item for item in demo.config["components"]}
     assert not [
         item
@@ -1110,12 +1301,19 @@ def test_annotation_image_actions_keep_original_view_checkbox_state() -> None:
         if item["type"] == "textbox"
         and "标注者" in item.get("props", {}).get("label", "")
     ]
-    original_view = next(
+    toggle_button = next(
         item["id"]
         for item in components.values()
-        if item["type"] == "checkbox"
-        and item.get("props", {}).get("label") == "显示原图及热区框"
+        if item["type"] == "button"
+        and item.get("props", {}).get("value") == "原图：关"
     )
+    toggle_event = next(
+        dep for dep in demo.config["dependencies"]
+        if (toggle_button, "click") in dep["targets"]
+    )
+    original_view = toggle_event["outputs"][0]
+    assert components[original_view]["type"] == "state"
+    assert demo.blocks[original_view].value is False
     gallery = next(
         item["id"]
         for item in components.values()
@@ -1129,6 +1327,41 @@ def test_annotation_image_actions_keep_original_view_checkbox_state() -> None:
     ]
     assert annotation_actions
     assert all(original_view in dep["inputs"] for dep in annotation_actions)
+
+
+def test_original_view_toggle_updates_display_and_state(monkeypatch) -> None:
+    import webui.annotation_tab as annotation_tab
+
+    renders = []
+
+    def render_outputs(service, session, *, original):
+        renders.append((session, original))
+        return "gallery", "file", "status", 1, []
+
+    monkeypatch.setattr(
+        annotation_tab,
+        "_annotation_outputs",
+        render_outputs,
+    )
+    callback = next(
+        item.fn for item in demo.fns.values() if item.fn.__name__ == "toggle_original_view"
+    )
+
+    enabled = callback("session", False)
+    disabled = callback("session", enabled[0])
+
+    assert renders == [
+        ("session", True),
+        ("session", False),
+    ]
+    assert enabled[:2] == (
+        True, gr.update(value="原图：开", variant="primary")
+    )
+    assert disabled[:2] == (
+        False, gr.update(value="原图：关", variant="secondary")
+    )
+    assert enabled[2:] == disabled[2:] == ("gallery", "file", "status", 1, [])
+    assert callback("", False)[2:] == annotation_tab._no_session_annotation
 
 
 def test_annotation_image_switching_hides_loading_animation() -> None:
@@ -1204,7 +1437,8 @@ def test_annotation_label_button_allows_relabeling(monkeypatch) -> None:
         ),
     )
     monkeypatch.setattr(
-        annotation_tab, "_annotation_outputs", lambda *args, **kwargs: ([], "", "", 1, [])
+        annotation_tab, "_annotation_outputs",
+        lambda *args, **kwargs: ([], "", "", 1, []),
     )
     button_id = next(
         item["id"] for item in demo.config["components"]
@@ -1217,7 +1451,9 @@ def test_annotation_label_button_allows_relabeling(monkeypatch) -> None:
 
     demo.fns[dependency["id"]].fn("session", False)
 
-    assert calls == [("session", "defocused", {"advance": True, "overwrite": True})]
+    assert calls == [
+        ("session", "defocused", {"advance": True, "overwrite": True})
+    ]
 
 
 def test_annotation_counter_has_room_for_status_text() -> None:

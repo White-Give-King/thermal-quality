@@ -21,7 +21,7 @@ def _version_display(status: dict[str, Any]) -> tuple[list[tuple[str, int]], str
     versions = status["versions"]
     assert isinstance(versions, list)
     if not versions or not any(record["sample_count"] > 0 for record in versions):
-        return [], "尚无有效版本，请先准备包含已标注数据的基础版本。"
+        return [], "尚无有效版本，请先在“模型训练”页开始训练以创建基础版本。"
     active_version = int(status["active_version"])
     choices: list[tuple[str, int]] = []
     active_count = 0
@@ -64,8 +64,9 @@ def build_dataset_version_tab(
     tab: gr.Tab | None = None,
 ) -> None:
     gr.Markdown(
-        "`data/` 初始化为 v1。没有有效版本时，请先准备包含已标注数据的基础版本。"
-        "导入图片创建并训练新版本；选择版本即可切换生效版本，删除版本会移除对应快照和训练产物，共享图片保留。",
+        "没有有效版本时，请先在“模型训练”页开始训练以创建 V0 基础版本。"
+        "导入图片后会创建并训练新版本。"
+        "选择版本即可切换生效版本，删除版本会移除对应快照和训练产物，共享图片保留。",
         elem_classes=["tab-hint"],
     )
     with gr.Row():
@@ -101,12 +102,14 @@ def build_dataset_version_tab(
             file_count="multiple",
             file_types=["image"],
             type="filepath",
+            interactive=False,
         )
         defocused_files = gr.File(
             label="不清晰（defocused）图片",
             file_count="multiple",
             file_types=["image"],
             type="filepath",
+            interactive=False,
         )
     with gr.Row(equal_height=True):
         import_button = gr.Button(
@@ -139,6 +142,8 @@ def build_dataset_version_tab(
             message,
             _delete_button_update(status),
             gr.Button(interactive=bool(choices)),
+            gr.update(interactive=bool(choices)),
+            gr.update(interactive=bool(choices)),
         )
 
     def import_dataset(root: str, sharp: Any, defocused: Any):
@@ -152,11 +157,12 @@ def build_dataset_version_tab(
             raise gr.Error(f"导入数据集失败：{exc}") from exc
         choices, message = _version_display(status)
         job = status["training_job"]
-        training_message = {
-            "queued": "训练已排队。",
-            "running": "训练已启动。",
-            "failed": f'训练启动失败：{service.training_status(job["job_id"])["log"]}',
-        }[job["status"]]
+        if job["status"] == "failed":
+            training_message = f'训练启动失败：{service.training_status(job["job_id"])["log"]}'
+        else:
+            training_message = {"queued": "训练已排队。", "running": "训练已启动。"}[
+                job["status"]
+            ]
         return (
             gr.Dropdown(choices=choices, value=status["active_version"]),
             f"导入成功。{training_message} 任务 ID：`{job['job_id']}`。{message}",
@@ -187,7 +193,7 @@ def build_dataset_version_tab(
         root: str,
         version: int | float | None,
         confirmed: bool,
-    ) -> tuple[Any, str, str, Any, Any]:
+    ) -> tuple[Any, str, str, Any, Any, Any, Any]:
         if version is None or isinstance(version, bool) or int(version) != version:
             raise gr.Error("请选择要删除的数据集版本。")
         try:
@@ -200,6 +206,8 @@ def build_dataset_version_tab(
                     "删除已取消。",
                     _delete_button_update(current),
                     gr.Button(interactive=bool(choices)),
+                    gr.update(interactive=bool(choices)),
+                    gr.update(interactive=bool(choices)),
                 )
             if version == current["active_version"]:
                 deleting_active = True
@@ -224,6 +232,8 @@ def build_dataset_version_tab(
             "请选择数据集版本。",
             _delete_button_update(status),
             gr.Button(interactive=bool(choices)),
+            gr.update(interactive=bool(choices)),
+            gr.update(interactive=bool(choices)),
         )
 
     def show_training(root: str, version: int | float | None) -> str:
@@ -248,7 +258,7 @@ def build_dataset_version_tab(
     refresh_button.click(
         refresh_versions,
         inputs=data_root.root,
-        outputs=[version_select, version_status, delete_button, import_button],
+        outputs=[version_select, version_status, delete_button, import_button, sharp_files, defocused_files],
         api_name=False,
     )
     import_button.click(
@@ -276,7 +286,7 @@ def build_dataset_version_tab(
     delete_button.click(
         delete_version,
         inputs=[data_root.root, version_select, delete_confirmed],
-        outputs=[version_select, version_status, training_detail, delete_button, import_button],
+        outputs=[version_select, version_status, training_detail, delete_button, import_button, sharp_files, defocused_files],
         api_name=False,
         js=(
             "(root, version, _confirmed) => { "
@@ -296,13 +306,13 @@ def build_dataset_version_tab(
     blocks.load(
         refresh_versions,
         inputs=data_root.root,
-        outputs=[version_select, version_status, delete_button, import_button],
+        outputs=[version_select, version_status, delete_button, import_button, sharp_files, defocused_files],
         api_name=False,
     )
     if tab is not None:
         tab.select(
             refresh_versions,
             inputs=data_root.root,
-            outputs=[version_select, version_status, delete_button, import_button],
+            outputs=[version_select, version_status, delete_button, import_button, sharp_files, defocused_files],
             api_name=False,
         )
