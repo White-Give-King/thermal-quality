@@ -1097,6 +1097,9 @@ def test_annotation_gallery_provides_preview_without_separate_image_view() -> No
         and item.get("props", {}).get("placeholder") == "图片序号"
     )
     assert index["props"]["show_label"] is False
+    assert '#annotation-index input[type="number"]' in demo.css
+    assert "::-webkit-inner-spin-button" in demo.css
+    assert "::-webkit-outer-spin-button" in demo.css
 
 
 def test_annotation_image_actions_keep_original_view_checkbox_state() -> None:
@@ -1126,6 +1129,25 @@ def test_annotation_image_actions_keep_original_view_checkbox_state() -> None:
     ]
     assert annotation_actions
     assert all(original_view in dep["inputs"] for dep in annotation_actions)
+
+
+def test_annotation_image_switching_hides_loading_animation() -> None:
+    components = {item["id"]: item for item in demo.config["components"]}
+    gallery_id = next(
+        component_id
+        for component_id, item in components.items()
+        if item["type"] == "gallery"
+        and item["props"].get("elem_id") == "annotation-gallery"
+    )
+    switch_events = [
+        dependency
+        for dependency in demo.config["dependencies"]
+        if gallery_id in dependency["outputs"]
+        and any(event != "load" for _, event in dependency["targets"])
+    ]
+
+    assert switch_events
+    assert all(event["show_progress"] == "hidden" for event in switch_events)
 
 
 def test_next_annotation_navigates_to_the_immediately_following_image(monkeypatch) -> None:

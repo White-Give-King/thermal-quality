@@ -160,6 +160,14 @@ _CSS = """
 #annotation-counter p {
     overflow-wrap: anywhere;
 }
+#annotation-index input[type="number"] {
+    -moz-appearance: textfield;
+}
+#annotation-index input[type="number"]::-webkit-inner-spin-button,
+#annotation-index input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
 #annotation-gallery [data-testid="status-tracker"],
 #annotation-filename [data-testid="status-tracker"],
 #annotation-counter [data-testid="status-tracker"],

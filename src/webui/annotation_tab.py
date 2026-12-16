@@ -233,6 +233,7 @@ def build_annotation_tab(
         inputs=[annotation_session, annotation_index, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
 
     def next_annotation(
@@ -247,6 +248,7 @@ def build_annotation_tab(
         inputs=[annotation_session, annotation_index, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
 
     def next_unlabeled_annotation(
@@ -270,6 +272,7 @@ def build_annotation_tab(
         inputs=[annotation_session, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
 
     def _select_neighbour(
@@ -291,12 +294,14 @@ def build_annotation_tab(
         inputs=[annotation_session, gallery_indices_state, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
     annotation_index.submit(
         navigate_annotation,
         inputs=[annotation_session, annotation_index, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
     original_view.change(
         lambda session, original: _annotation_outputs(service, session, original=original)
@@ -305,6 +310,7 @@ def build_annotation_tab(
         inputs=[annotation_session, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
 
     def label_image(
@@ -325,6 +331,7 @@ def build_annotation_tab(
         inputs=[annotation_session, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
     quick_defocused.click(
         lambda session, original: label_image(
@@ -333,4 +340,5 @@ def build_annotation_tab(
         inputs=[annotation_session, original_view],
         outputs=annotation_view_outputs,
         api_name=False,
+        show_progress="hidden",
     )
