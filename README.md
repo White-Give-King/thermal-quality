@@ -140,6 +140,8 @@ gradio app.py
 
 默认启动数据集版本和图片推理界面；图片标注和模型训练页面默认关闭。需要时使用 `gradio app.py -- --enable-annotation` 启用标注，或 `gradio app.py -- --enable-training` 启用手动模型训练；两个参数可同时使用。也可运行 `python app.py --enable-annotation --enable-training`。自定义端口时加上 `--port 8080`；使用 `gradio app.py` 时，`--` 后的参数会传给应用脚本。旧的 `--inference-only` 参数已移除。
 
+页面版本号读取已安装的项目元数据。修改项目版本后，需重新运行 `python -m pip install -e . --no-deps`，再重启 WebUI。
+
 服务默认监听所有网络接口（`0.0.0.0`），本机可通过 `http://127.0.0.1:7860` 访问；同一网络中的其他设备也可能在防火墙允许时访问。服务没有登录认证，且界面/API 可启动训练进程并读取用户指定路径的文件。请限制防火墙访问，仅在可信网络中使用，不要直接暴露到公网。
 
 打开 `http://127.0.0.1:7860`：
